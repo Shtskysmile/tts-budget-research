@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tts-budget-research"
+version = "0.1.0"
+description = "Single-model test-time scaling and verification-guided budget allocation research code"
+requires-python = ">=3.10"
+dependencies = ["torch==2.1.0", "transformers==4.44.0", "sympy>=1.12"]
+
+[project.optional-dependencies]
+data = ["pandas>=2.0", "pyarrow>=14"]
+test = ["pytest>=8"]
+
+[project.scripts]
+tts-budget = "tts_budget.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
