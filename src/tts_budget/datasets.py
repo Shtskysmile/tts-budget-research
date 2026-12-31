@@ -145,16 +145,63 @@ def _load_math_cal(root: Path, n: int, seed: int) -> list[dict]:
     groups = {}
     for p in files:
         match = re.search(r"level([1-5])", p.name)
-        if match: groups[int(match.group(1))] = [dict(_norm_record("math500", x, i), problem_id=f"math_l{match.group(1)}_{_norm_record('math500',x,i)['problem_id']}") for i,x in enumerate(_read_records(p))]
+        if match:
+            level = int(match.group(1))
+            items = []
+            level_hashes = set()
+            for i, x in enumerate(_read_records(p)):
+                rec = dict(_norm_record("math500", x, i), problem_id=f"math_l{match.group(1)}_{i:05d}")
+                h = normalized_problem_hash(rec["problem"])
+                if h in level_hashes:
+                    continue
+                level_hashes.add(h)
+                items.append(rec)
+            groups[level] = items
     if len(groups) != 5: raise FileNotFoundError(f"Expected level1_train.parquet ... level5_train.parquet under {root}")
     counts = POC_COUNTS if n == 200 else {i: int(n * v / 500) for i,v in MATH_COUNTS.items()}
     if n != 200:
         # Largest remainder allocation, preserving official proportions.
         raw = {i:n*v/500 for i,v in MATH_COUNTS.items()}; counts={i:int(raw[i]) for i in raw}
         for i in sorted(raw, key=lambda k: raw[k]-counts[k], reverse=True)[:n-sum(counts.values())]: counts[i]+=1
-    rng = random.Random(seed); chosen=[]
-    for level in range(1,6): chosen.extend(rng.sample(groups[level], min(counts[level],len(groups[level]))))
-    return chosen
+    rng = random.Random(seed)
+    slots: list[tuple[int, int]] = []
+    level_items: dict[int, list[tuple[str, dict]]] = {}
+    for level in range(1, 6):
+        if counts[level] == 0:
+            continue
+        shuffled = list(groups[level])
+        rng.shuffle(shuffled)
+        level_items[level] = [(normalized_problem_hash(r["problem"]), r) for r in shuffled]
+        for slot_idx in range(counts[level]):
+            slots.append((level, slot_idx))
+
+    match_hash_to_slot: dict[str, tuple[int, int]] = {}
+    slot_record: dict[tuple[int, int], dict] = {}
+
+    def _augment(slot: tuple[int, int], visited_levels: set[int]) -> bool:
+        lvl = slot[0]
+        visited_levels.add(lvl)
+        items = level_items[lvl]
+        for h, rec in items:
+            if h not in match_hash_to_slot:
+                match_hash_to_slot[h] = slot
+                slot_record[slot] = rec
+                return True
+        for h, rec in items:
+            prev = match_hash_to_slot[h]
+            if prev[0] in visited_levels:
+                continue
+            if _augment(prev, visited_levels):
+                match_hash_to_slot[h] = slot
+                slot_record[slot] = rec
+                return True
+        return False
+
+    for slot in slots:
+        if not _augment(slot, set()):
+            raise ValueError(f"Insufficient unique calibration items for MATH level {slot[0]}")
+
+    return [slot_record[slot] for slot in slots]
 
 
 def load_dataset(dataset: str, split: str = "test", *, data_dir: str|Path|None=None, gsm8k_dir: str|Path|None=None, n_cal: int=250, seed: int=0, limit: int|None=None) -> list[dict]:
