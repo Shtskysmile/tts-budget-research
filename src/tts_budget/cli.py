@@ -88,56 +88,72 @@ def main(argv=None):
         out=Path(args.output);out.parent.mkdir(parents=True,exist_ok=True);res=fit_calibration(items,test,scores=scores,out_path=out,model=args.model,dataset=args.dataset);print(json.dumps(res,indent=2));return 0
     if args.command=="health-check":
         rows=load_dataset("gsm8k","test",data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir,limit=args.limit); report={}
-        predictions={}
+        predictions={}; tested_dtypes=[]
         for dtype in args.dtypes.split(","):
-            args.dtype=dtype; engine=_engine(args); correct=0; predictions[dtype]=[]
-            for x in rows:
-                result=run_method(x,engine,"greedy",dataset="gsm8k",max_tokens=512);correct+=result.correct;predictions[dtype].append(result.pred_answer)
-            report[dtype]={"n":len(rows),"accuracy":correct/len(rows)}
-            if report[dtype]["accuracy"]<.50:raise RuntimeError(f"health-check accuracy collapse for {dtype}: {report[dtype]['accuracy']:.3f}")
-            # Exercise real left-padded B=1/B=4 generation and slot compaction on this device.
-            sample=rows[:4]; single_recs=[engine.generate_records(x["problem"],max_new_tokens=16,temperature=0.,num_return_sequences=1)[0] for x in sample]
-            single_ids=[r.token_ids for r in single_recs]
+            dtype=dtype.strip()
+            if not dtype:continue
+            tested_dtypes.append(dtype)
+            engine=None
             try:
-                import torch
-                from .engine import batched_decode_with_compaction
-                encoded=[engine.encode(x["problem"])[0] for x in sample]; width=max(x.numel() for x in encoded);ids=torch.full((len(encoded),width),engine.tokenizer.pad_token_id,dtype=torch.long,device=engine.device);mask=torch.zeros_like(ids)
-                for i,t in enumerate(encoded):ids[i,-t.numel():]=t;mask[i,-t.numel():]=1
-                batched=batched_decode_with_compaction(engine.model,ids,mask,max_new_tokens=16,enable_slot_compaction=True,tokenizer=engine.tokenizer)
-                report[dtype]["padding_compaction_equivalent"]=(batched["token_ids"]==single_ids)
-                report[dtype]["slot_compaction_events"]=int(batched["slot_compaction_events"])
-                if not report[dtype]["padding_compaction_equivalent"]:raise RuntimeError(f"B=1/B=4 left-padding compaction token_ids drift for {dtype}")
-                if report[dtype]["slot_compaction_events"]<=0:
-                    # Force an early stop boundary so slot compaction is verified even if EOS didn't fire in 16 tokens.
-                    eos_probe=batched_decode_with_compaction(engine.model,ids,mask,max_new_tokens=4,enable_slot_compaction=True,chunk_size=2,tokenizer=engine.tokenizer,online_stop_fn=lambda step,active,*_:([active[0]] if step==2 and active else [],0))
-                    report[dtype]["slot_compaction_events"]=int(eos_probe["slot_compaction_events"])
-                if report[dtype]["slot_compaction_events"]<=0:raise RuntimeError(f"slot compaction did not trigger for {dtype}")
-            except RuntimeError:raise
-            except Exception as exc:report[dtype]["padding_compaction_equivalent"]=False;raise RuntimeError(f"padding equivalence check failed: {exc}")
-            del engine;gc.collect()
-            try:
-                import torch
-                if hasattr(torch,"npu") and torch.npu.is_available():torch.npu.empty_cache()
-                elif torch.cuda.is_available():torch.cuda.empty_cache()
-            except Exception:pass
+                args.dtype=dtype; engine=_engine(args); correct=0; preds=[]
+                for x in rows:
+                    result=run_method(x,engine,"greedy",dataset="gsm8k",max_tokens=512);correct+=result.correct;preds.append(result.pred_answer)
+                predictions[dtype]=preds
+                acc=correct/len(rows) if rows else 0.0
+                report[dtype]={"n":len(rows),"accuracy":acc,"accuracy_ok":(not rows) or (acc>=0.50)}
+                # Exercise real left-padded B=1/B=4 generation and slot compaction on this device.
+                try:
+                    sample=rows[:4]; single_recs=[engine.generate_records(x["problem"],max_new_tokens=16,temperature=0.,num_return_sequences=1)[0] for x in sample]
+                    single_ids=[r.token_ids for r in single_recs]
+                    import torch
+                    from .engine import batched_decode_with_compaction
+                    encoded=[engine.encode(x["problem"])[0] for x in sample]; width=max(x.numel() for x in encoded);ids=torch.full((len(encoded),width),engine.tokenizer.pad_token_id,dtype=torch.long,device=engine.device);mask=torch.zeros_like(ids)
+                    for i,t in enumerate(encoded):ids[i,-t.numel():]=t;mask[i,-t.numel():]=1
+                    batched=batched_decode_with_compaction(engine.model,ids,mask,max_new_tokens=16,enable_slot_compaction=True,tokenizer=engine.tokenizer)
+                    report[dtype]["padding_compaction_equivalent"]=bool(batched["token_ids"]==single_ids)
+                    report[dtype]["slot_compaction_events"]=int(batched["slot_compaction_events"])
+                    if report[dtype]["slot_compaction_events"]<=0:
+                        # Force an early stop boundary so slot compaction is verified even if EOS didn't fire in 16 tokens.
+                        eos_probe=batched_decode_with_compaction(engine.model,ids,mask,max_new_tokens=4,enable_slot_compaction=True,chunk_size=2,tokenizer=engine.tokenizer,online_stop_fn=lambda step,active,*_:([active[0]] if step==2 and active else [],0))
+                        report[dtype]["slot_compaction_events"]=int(eos_probe["slot_compaction_events"])
+                    report[dtype]["padding_ok"]=bool(report[dtype]["padding_compaction_equivalent"] and report[dtype]["slot_compaction_events"]>0)
+                except Exception as exc:
+                    report[dtype]["padding_compaction_equivalent"]=False
+                    report[dtype].setdefault("slot_compaction_events",0)
+                    report[dtype]["padding_ok"]=False
+                    report[dtype]["padding_error"]=str(exc)
+            except Exception as exc:
+                predictions.pop(dtype,None)
+                report[dtype]={"n":len(rows),"accuracy":0.0,"accuracy_ok":False,"padding_compaction_equivalent":False,"slot_compaction_events":0,"padding_ok":False,"error":str(exc)}
+            finally:
+                if engine is not None:del engine
+                gc.collect()
+                try:
+                    import torch
+                    if hasattr(torch,"npu") and torch.npu.is_available():torch.npu.empty_cache()
+                    elif torch.cuda.is_available():torch.cuda.empty_cache()
+                except Exception:pass
         ref=predictions.get("float32",[]); verdict={d:sum(a==b for a,b in zip(v,ref))/max(1,len(ref)) for d,v in predictions.items() if ref}
         max_drift=max((1.0-x for x in verdict.values()),default=0.0)
-        bf16_drift=1.0-verdict["bfloat16"] if "bfloat16" in verdict else 0.0
-        fp16_drift=1.0-verdict["float16"] if "float16" in verdict else 0.0
         tol=0.02+1e-9
-        if bf16_drift>tol and "float16" in verdict and fp16_drift<=tol:
-            recommended="float16"
-        elif bf16_drift>tol and fp16_drift>tol:
-            recommended="float32"
-        elif "bfloat16" in report:
-            recommended="bfloat16"
-        else:
-            recommended=next((d for d in ("float16","float32") if d in report),"bfloat16")
-        report["drift_vs_float32"]=verdict;report["max_drift_vs_float32"]=max_drift;report["drift_exceeded"]=max_drift>tol;report["safest_zero_drift_dtype"]=next((d for d,x in verdict.items() if x==1.),None);report["recommended_dtype"]=recommended
+        def _dtype_ok(d):
+            if d not in report:return False
+            info=report[d]
+            acc_ok=(not rows) or (info.get("accuracy",0.0)>=0.50)
+            pad_ok=bool(info.get("padding_ok",False))
+            drift_ok=(not ref) or (d in verdict and (1.0-verdict[d])<=tol)
+            return acc_ok and pad_ok and drift_ok
+        recommended=next((d for d in ("bfloat16","float16","float32") if _dtype_ok(d)),None)
+        if recommended is None:
+            recommended=next((d for d in tested_dtypes if _dtype_ok(d)),None)
+        safest_zero_drift_dtype="float32" if _dtype_ok("float32") else next((d for d in tested_dtypes if _dtype_ok(d) and d in verdict and verdict[d]==1.0),None)
+        report["drift_vs_float32"]=verdict;report["max_drift_vs_float32"]=max_drift;report["drift_exceeded"]=max_drift>tol;report["safest_zero_drift_dtype"]=safest_zero_drift_dtype;report["recommended_dtype"]=recommended
         out_path=Path(args.output)
         report_file=out_path if out_path.suffix==".json" else out_path/"health_report.json"
         report_file.parent.mkdir(parents=True,exist_ok=True)
         report_file.write_text(json.dumps(report,indent=2)+"\n")
+        if recommended is None:
+            raise RuntimeError(f"health-check failed for all tested dtypes: {tested_dtypes}")
         print(json.dumps(report,indent=2));return 0
     rows=load_dataset(args.dataset,args.split,data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir,limit=args.limit)
     calibrated={"veri_stop","deer","deepconf","spec_compress"}

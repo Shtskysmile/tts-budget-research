@@ -135,3 +135,34 @@ class TelemetryTests(unittest.TestCase):
    self.assertAlmostEqual(rep['max_drift_vs_float32'],1.0-49/50)
    self.assertFalse(rep['drift_exceeded'])
    self.assertEqual(rep['recommended_dtype'],'bfloat16')
+ def test_health_check_bf16_padding_drift_falls_back_to_fp32(self):
+  from unittest.mock import patch
+  import torch
+  import tts_budget.cli as cli
+  import tts_budget.engine as engine_mod
+  from tts_budget.engine import TraceRecord
+  rows=[{'problem_id':f'p{i}','problem':f'q{i}','gold_answer':'42','answer':'42'} for i in range(4)]
+  class FakeTok:
+   pad_token_id=0
+   def decode(self,ids,**kw):return '\\boxed{42}'
+  class FakeEngine:
+   def __init__(self,dtype):
+    self.dtype=dtype;self.model=dtype;self.tokenizer=FakeTok();self.device=torch.device('cpu')
+   def encode(self,prompt):return torch.tensor([[1,2]],dtype=torch.long)
+   def generate_records(self,prompt,max_new_tokens=512,temperature=0.,num_return_sequences=1,seed=None,enable_slot_compaction=True):
+    return [TraceRecord([1,2],'\\boxed{42}',2,prefill_tokens=2) for _ in range(num_return_sequences)]
+  def fake_batched(model,ids,mask,**kw):
+   # Simulate bfloat16 B=1 vs B=4 left-padding compaction token drift while float32 passes.
+   toks=[[1,99] for _ in range(ids.shape[0])] if model=='bfloat16' else [[1,2] for _ in range(ids.shape[0])]
+   return {'token_ids':toks,'slot_compaction_events':1}
+  with tempfile.TemporaryDirectory() as d:
+   out_file=Path(d)/'health_report.json'
+   with patch.object(cli,'load_dataset',lambda *a,**k:rows),patch.object(cli,'_engine',lambda a:FakeEngine(a.dtype)),patch.object(engine_mod,'batched_decode_with_compaction',fake_batched):
+    rc=cli.main(['health-check','--dtypes','bfloat16,float32','--limit','4','--output',str(out_file)])
+   self.assertEqual(rc,0)
+   rep=json.loads(out_file.read_text())
+   self.assertFalse(rep['bfloat16']['padding_compaction_equivalent'])
+   self.assertFalse(rep['bfloat16']['padding_ok'])
+   self.assertTrue(rep['float32']['padding_compaction_equivalent'])
+   self.assertTrue(rep['float32']['padding_ok'])
+   self.assertEqual(rep['recommended_dtype'],'float32')
