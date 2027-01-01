@@ -65,7 +65,7 @@ class MethodTests(unittest.TestCase):
   def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=64,**kwargs):
    return run_online(engine,prompt_ids,n,budget,temp,seed,compact,cb,chunk_size)
   with patch.object(methods,'_shared_decode',shared),patch.object(methods,'_probe',probe),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}),patch.object(methods,'run_kv_shared_probe',verify),patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3]])):
-   r=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':.9,'tau_depth':.5})
+   r=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':.9,'tau_depth':.5},enable_contrastive_verify=True)
   self.assertEqual([n for n,_,_ in calls],[2,2,4])
   self.assertTrue(all(compact for _,compact,_ in calls))
   self.assertTrue(all(cs==64 for _,_,cs in calls))
@@ -74,16 +74,19 @@ class MethodTests(unittest.TestCase):
   self.assertEqual(r.total_generated_tokens,sum(t.num_generated_tokens for t in r.traces)+sum(t.num_generated_tokens for t in r.aux_records))
   with patch.object(methods,'_shared_decode',shared),patch.object(methods,'_probe',probe),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}),patch.object(methods,'run_kv_shared_probe',verify),patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3]])):
    calls.clear()
-   no_depth=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_depth_stop=True,calibration={'tau_width':.9})
+   no_depth=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_depth_stop=True,calibration={'tau_width':.9},enable_contrastive_verify=True)
    self.assertFalse(no_depth.depth_stopped)
    calls.clear()
-   no_width=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_width_realloc=True,calibration={'tau_width':.9})
+   no_width=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_width_realloc=True,calibration={'tau_width':.9},enable_contrastive_verify=True)
    self.assertEqual([n for n,_,_ in calls],[8])
    calls.clear()
-   no_verify=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_contrastive_verify=True,calibration={'tau_width':.9})
+   no_verify=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_contrastive_verify=True,calibration={'tau_width':.9},enable_contrastive_verify=True)
    self.assertFalse(no_verify.verification_triggered)
    calls.clear()
-   no_compact=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_slot_compaction=True,calibration={'tau_width':.9})
+   default_no_verify=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':.9})
+   self.assertFalse(default_no_verify.verification_triggered)
+   calls.clear()
+   no_compact=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_slot_compaction=True,calibration={'tau_width':.9},enable_contrastive_verify=True)
    self.assertTrue(all(not compact for _,compact,_ in calls))
 
  def test_veri_stop_v2_progressive_2_to_4_supermajority_exit(self):
@@ -168,7 +171,7 @@ class MethodTests(unittest.TestCase):
   def verify_probe(*a,**k):
    return TraceRecord([9,10,11],'42}',3,geom_prob=.95)
   with patch.object(methods,'_shared_decode',shared),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':11}),patch.object(methods,'run_kv_shared_probe',verify_probe),patch.object(methods,'_encode',spy_encode):
-   r=run_method({'problem':'compute x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':.99,'tau_depth':.99})
+   r=run_method({'problem':'compute x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':.99,'tau_depth':.99},enable_contrastive_verify=True)
   self.assertTrue(r.verification_triggered)
   self.assertEqual(len(captured_suffixes),1)
   sfx=captured_suffixes[0]
@@ -533,3 +536,40 @@ class MethodTests(unittest.TestCase):
   self.assertTrue(methods._guard_passes(0.9,{},"tau_depth",0.5,calibrated=False))
   self.assertTrue(methods._guard_passes(0.9,{"tau_depth":0.5},"tau_depth",0.5,calibrated=True))
   self.assertFalse(methods._guard_passes(0.9,{"tau_depth":None},"tau_depth",0.5,calibrated=True))
+
+ def test_ablate_no_truncation_rescue_skips_probe(self):
+  import torch
+  import tts_budget.methods as methods
+  from unittest.mock import patch
+  class Online(MockEngine):
+   model=object()
+   tokenizer=type('Tok',(),{'padding_side':'left','decode':lambda self,ids,**kw:'still thinking no box'})()
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+  def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=64,**kwargs):
+   return {'traces':[TraceRecord(list(range(6)),'still thinking no box',6,stop_reason='max_tokens',per_token_conf=[.8]*6,per_token_top1_prob=[.9]*6) for _ in range(n)]}
+  probe_calls=[]
+  def rescue_probe(*a,**k):
+   probe_calls.append(1)
+   return TraceRecord([7,8,9],'42}',3,geom_prob=.95)
+  patches=(
+   patch.object(methods,'_shared_decode',shared),
+   patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}),
+   patch.object(methods,'prefill_prefix_tokens',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((1,8),dtype=torch.long),'position_ids':torch.zeros((1,8),dtype=torch.long),'prefill_tokens':8}),
+   patch.object(methods,'run_kv_shared_probe',rescue_probe),
+   patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3,4]])),
+  )
+  with patches[0],patches[1],patches[2],patches[3],patches[4]:
+   r_on=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=6,calibration={'tau_width':.99,'tau_depth':.5})
+   on_probes=len(probe_calls)
+   r_off=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=6,calibration={'tau_width':.99,'tau_depth':.5},ablate_no_truncation_rescue=True)
+  self.assertGreater(on_probes,0)
+  self.assertEqual(len(probe_calls),on_probes)
+  self.assertGreater(len(r_on.aux_records),0)
+  self.assertEqual(r_on.pred_answer,'42')
+  self.assertTrue(r_on.correct)
+  self.assertFalse(r_on.verification_triggered)
+  self.assertEqual(len(r_off.aux_records),0)
+  self.assertNotEqual(r_off.pred_answer,'42')
+  self.assertFalse(r_off.correct)
+  self.assertFalse(r_off.verification_triggered)

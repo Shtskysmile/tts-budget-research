@@ -18,7 +18,8 @@ def build_parser():
     h=sub.add_parser("health-check");_add_model(h);h.add_argument("--gsm8k-dir");h.add_argument("--data-dir");h.add_argument("--output","--output-dir",dest="output",default="outputs/health_check");h.add_argument("--limit",type=int,default=50);h.add_argument("--dtypes",default="float16,bfloat16,float32")
     c=sub.add_parser("calibrate");_add_model(c);c.add_argument("--dataset",default="math500",choices=["gsm8k","math500","arc_c"]);c.add_argument("--data-dir");c.add_argument("--gsm8k-dir");c.add_argument("--n-cal",type=int,default=250);c.add_argument("--seed",type=int,default=0);c.add_argument("--max-tokens",type=int,default=384);c.add_argument("--shard-idx",type=int,default=0);c.add_argument("--num-shards",type=int,default=1);c.add_argument("--output",default="outputs/calibration.json")
     mc=sub.add_parser("merge-calibration");mc.add_argument("--shards",required=True);mc.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);mc.add_argument("--model",required=True);mc.add_argument("--delta",type=float,default=0.04);mc.add_argument("--seed",type=int,default=0);mc.add_argument("--data-dir");mc.add_argument("--gsm8k-dir");mc.add_argument("--output",required=True)
-    e=sub.add_parser("eval");_add_model(e);e.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);e.add_argument("--split",default="test");e.add_argument("--data-dir");e.add_argument("--gsm8k-dir");e.add_argument("--method",default="greedy",choices=sorted(METHODS));e.add_argument("--output",default="outputs/run");e.add_argument("--calibration");e.add_argument("--limit",type=int);e.add_argument("--seed",type=int,default=0);e.add_argument("--max-tokens",type=int,default=1024);e.add_argument("--resume",action="store_true");e.add_argument("--batch-size",type=int,default=1);e.add_argument("--ablate-no-depth-stop",action="store_true");e.add_argument("--ablate-no-width-realloc",action="store_true");e.add_argument("--ablate-no-contrastive-verify",action="store_true");e.add_argument("--ablate-no-slot-compaction",action="store_true")
+    e=sub.add_parser("eval");_add_model(e);e.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);e.add_argument("--split",default="test");e.add_argument("--data-dir");e.add_argument("--gsm8k-dir");e.add_argument("--method",default="greedy",choices=sorted(METHODS));e.add_argument("--output",default="outputs/run");e.add_argument("--calibration");e.add_argument("--limit",type=int);e.add_argument("--seed",type=int,default=0);e.add_argument("--max-tokens",type=int,default=1024);e.add_argument("--resume",action="store_true");e.add_argument("--batch-size",type=int,default=1);e.add_argument("--num-shards",type=int,default=1);e.add_argument("--shard-idx",type=int,default=0);e.add_argument("--ablate-no-depth-stop",action="store_true");e.add_argument("--ablate-no-width-realloc",action="store_true");e.add_argument("--ablate-no-contrastive-verify",action="store_true");e.add_argument("--ablate-no-slot-compaction",action="store_true");e.add_argument("--ablate-no-truncation-rescue",action="store_true")
+    me=sub.add_parser("merge-eval");me.add_argument("--shards",required=True);me.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);me.add_argument("--split",default="test");me.add_argument("--output",required=True);me.add_argument("--data-dir");me.add_argument("--gsm8k-dir")
     g=sub.add_parser("gate-check");g.add_argument("--run-dir",required=True);g.add_argument("--n-min",type=int,default=200)
     q=sub.add_parser("compare");q.add_argument("--run-dir",required=True);q.add_argument("--baseline-dir",required=True);q.add_argument("--output")
     return p
@@ -46,8 +47,7 @@ def main(argv=None):
         accdiff=100*(sum(correct)/len(ids)-sum(base)/len(ids)) if ids else 0.;reduction=100*(tb-ta)/tb if tb else 0.
         unpaired_pe=sum((bool(ia[i].get("depth_stopped")) or bool(ia[i].get("width_early_exited"))) and not bool(ia[i].get("correct")) for i in ids)/len(ids) if ids else 0.
         paired_pe=sum((bool(ia[i].get("depth_stopped")) or bool(ia[i].get("width_early_exited"))) and not bool(ia[i].get("correct")) and bool(ib[i].get("correct")) for i in ids)/len(ids) if ids else 0.
-        pe_rate=max(unpaired_pe,paired_pe)
-        res={"n":len(ids),"mcnemar_p":mcnemar_p(correct,base),"bootstrap_ci95":[100*lo,100*hi],"acc_diff_pp":accdiff,"tok_reduction_pct":reduction,"premature_exit_error_rate":pe_rate}
+        res={"n":len(ids),"mcnemar_p":mcnemar_p(correct,base),"bootstrap_ci95":[100*lo,100*hi],"acc_diff_pp":accdiff,"tok_reduction_pct":reduction,"premature_exit_error_rate":paired_pe,"paired_premature_exit_error_rate":paired_pe,"unpaired_premature_exit_error_rate":unpaired_pe}
         targets=[Path(args.run_dir)]
         if args.output and Path(args.output).resolve()!=Path(args.run_dir).resolve():
             targets.append(Path(args.output))
@@ -56,9 +56,113 @@ def main(argv=None):
             summary=_json(out/"summary.json");summary["paired_stats_vs_baselines"]={**summary.get("paired_stats_vs_baselines",{}),Path(args.baseline_dir).name:res}
             (out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
             dp=out/"layer_diagnostics.json";diag=_json(dp);diag["delta_vs_baseline"]={"acc_delta_pp":accdiff,"tok_reduction_pct":reduction}
-            od=dict(diag.get("overthinking_dynamics") or {});od["premature_exit_error_rate"]=pe_rate;diag["overthinking_dynamics"]=od
+            od=dict(diag.get("overthinking_dynamics") or {});od["premature_exit_error_rate"]=paired_pe;diag["overthinking_dynamics"]=od
             dp.write_text(json.dumps(diag,indent=2)+"\n")
         print(json.dumps(res,indent=2));return 0
+    if args.command=="merge-eval":
+        shard_dirs=[]
+        for part in str(args.shards).split(","):
+            spec=part.strip()
+            if not spec:continue
+            matches=sorted(glob.glob(spec)) if any(ch in spec for ch in "*?[") else [spec]
+            for m in matches:
+                mp=Path(m)
+                shard_dirs.append(mp.parent if mp.name=="metrics.jsonl" else mp)
+        if not shard_dirs:raise ValueError(f"no eval shard directories matched: {args.shards}")
+        calibrated_methods={"veri_stop","deer","deepconf","spec_compress"}
+        req_prov_keys=("method","model","dtype","dataset","split","seed","max_tokens","prompt_sha256","ablations","calibration_sha256","num_shards","shard_idx")
+        non_null_keys=("method","model","dtype","dataset","split","prompt_sha256","num_shards","shard_idx")
+        prov_keys=("method","model","dtype","dataset","split","seed","max_tokens","prompt_sha256","ablations","calibration_sha256")
+        ref_meta=None;expected_num_shards=None;seen_shards=set();by_pid={};shard0_diag={};shard0_summary={};expected_n_params=None
+        for sdir in shard_dirs:
+            mp=sdir/"run_meta.json";fp=sdir/"metrics.jsonl";sp=sdir/"summary.json"
+            if not mp.exists():raise FileNotFoundError(f"missing shard run_meta.json: {mp}")
+            if not fp.exists():raise FileNotFoundError(f"missing shard metrics.jsonl: {fp}")
+            if not sp.exists():raise ValueError(f"missing shard summary.json: {sp}")
+            meta=json.loads(mp.read_text())
+            missing_keys=[k for k in req_prov_keys if k not in meta]
+            if missing_keys:
+                raise ValueError(f"missing required provenance keys in {mp}: {missing_keys}")
+            for k in non_null_keys:
+                v=meta.get(k)
+                if v is None or (isinstance(v,str) and not v.strip()):
+                    raise ValueError(f"non-nullable provenance key '{k}' is empty or None in {mp}")
+            seed_v=meta.get("seed")
+            if not (isinstance(seed_v,int) and not isinstance(seed_v,bool)):
+                raise ValueError(f"invalid provenance 'seed' in {mp}: {seed_v!r}")
+            max_tok_v=meta.get("max_tokens")
+            if not (isinstance(max_tok_v,int) and not isinstance(max_tok_v,bool) and max_tok_v>0):
+                raise ValueError(f"invalid provenance 'max_tokens' in {mp}: {max_tok_v!r}")
+            abl_keys={"depth","width","contrastive","truncation_rescue","slot_compaction"}
+            is_sha256=lambda s:isinstance(s,str) and len(s)==64 and all(ch in "0123456789abcdef" for ch in s.lower())
+            psha_v=meta.get("prompt_sha256")
+            if not is_sha256(psha_v):
+                raise ValueError(f"invalid provenance 'prompt_sha256' in {mp}: {psha_v!r}")
+            abl_v=meta.get("ablations")
+            if not isinstance(abl_v,dict) or set(abl_v)!=abl_keys or not all(isinstance(v,bool) for v in abl_v.values()):
+                raise ValueError(f"invalid provenance 'ablations' in {mp}: {abl_v!r}")
+            cal_sha_v=meta.get("calibration_sha256")
+            if (meta.get("method") in calibrated_methods or cal_sha_v is not None) and not is_sha256(cal_sha_v):
+                raise ValueError(f"invalid provenance 'calibration_sha256' in {mp} for method {meta.get('method')!r}: {cal_sha_v!r}")
+            ns=int(meta["num_shards"]);si=int(meta["shard_idx"])
+            if ns<1 or not (0<=si<ns):raise ValueError(f"invalid shard topology in {mp}: shard_idx={si}, num_shards={ns}")
+            if meta.get("dataset")!=args.dataset or meta.get("split")!=args.split:
+                raise ValueError(f"shard dataset/split mismatch in {mp}: expected {args.dataset}/{args.split}, got {meta.get('dataset')}/{meta.get('split')}")
+            if expected_num_shards is None:expected_num_shards=ns
+            elif ns!=expected_num_shards:raise ValueError(f"inconsistent num_shards in {mp}: expected {expected_num_shards}, got {ns}")
+            if si in seen_shards:raise ValueError(f"duplicate shard_idx {si} in {mp}")
+            seen_shards.add(si)
+            if ref_meta is None:ref_meta=meta
+            else:
+                for k in prov_keys:
+                    if meta.get(k)!=ref_meta.get(k):
+                        raise ValueError(f"provenance mismatch in {mp} for '{k}': expected {ref_meta.get(k)!r}, got {meta.get(k)!r}")
+            s_data=json.loads(sp.read_text())
+            s_meta=s_data.get("meta") if isinstance(s_data,dict) else None
+            if not isinstance(s_meta,dict) or "n_params" not in s_meta:
+                raise ValueError(f"missing meta.n_params in {sp}")
+            np_val=s_meta.get("n_params")
+            if isinstance(np_val,bool) or not isinstance(np_val,int) or np_val<=0:
+                raise ValueError(f"invalid meta.n_params in {sp}: {np_val!r}")
+            if expected_n_params is None:expected_n_params=np_val
+            elif np_val!=expected_n_params:
+                raise ValueError(f"inconsistent meta.n_params in {sp}: expected {expected_n_params}, got {np_val}")
+            if si==0:
+                dp=sdir/"layer_diagnostics.json"
+                if not dp.exists():raise ValueError(f"missing shard-0 layer_diagnostics.json: {dp}")
+                shard0_diag=json.loads(dp.read_text())
+                shard0_summary=s_data
+            for line in fp.read_text().splitlines():
+                if not line.strip():continue
+                row=json.loads(line)
+                pid=row.get("problem_id")
+                if not pid:raise ValueError(f"empty problem_id in {fp}")
+                if pid in by_pid:raise ValueError(f"duplicate problem_id across shards: {pid}")
+                by_pid[pid]=row
+        if expected_num_shards is None or seen_shards!=set(range(expected_num_shards)):
+            raise ValueError(f"incomplete shard set: expected 0..{(expected_num_shards or 0)-1}, got {sorted(seen_shards)}")
+        official=load_dataset(args.dataset,args.split,data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir)
+        expected_pids=[str(item["problem_id"]) for item in official]
+        if len(expected_pids)!=len(set(expected_pids)):
+            raise ValueError("official dataset contains duplicate problem_id values")
+        if set(by_pid)!=set(expected_pids):
+            missing=sorted(set(expected_pids)-set(by_pid));extra=sorted(set(by_pid)-set(expected_pids))
+            raise ValueError(f"merged shard problem_ids do not match {args.dataset}/{args.split} (missing={len(missing)}, extra={len(extra)})")
+        cal_diag=dict(shard0_diag.get("calibration") or {})
+        if ref_meta.get("method") in calibrated_methods and not cal_diag:
+            raise ValueError(f"missing or empty calibration diagnostics in shard-0 layer_diagnostics.json for method {ref_meta.get('method')!r}")
+        if not cal_diag and ref_meta.get("calibration_path"):
+            cal_diag=_json(ref_meta.get("calibration_path"))
+        s0_meta=dict(shard0_summary.get("meta") or {})
+        merged_meta={k:ref_meta.get(k) for k in ("method","model","dtype","dataset","split","seed","batch_size","max_tokens","prompt_sha256","ablations","calibration_path","calibration_sha256")}
+        merged_meta["n_total"]=len(expected_pids)
+        merged_meta["git_commit"]=s0_meta.get("git_commit",os.popen("git rev-parse HEAD 2>/dev/null").read().strip())
+        merged_meta["hyperparams"]=s0_meta.get("hyperparams",{"max_tokens":ref_meta.get("max_tokens")})
+        merged_meta["n_params"]=expected_n_params
+        writer=TelemetryWriter(Path(args.output),meta=merged_meta,diagnostics={"calibration":cal_diag},resume=False)
+        for pid in expected_pids:
+            writer.write_problem(by_pid[pid])
+        summary=writer.finalize();print(json.dumps(summary["overall"],indent=2));return 0
     if args.command=="merge-calibration":
         shard_paths=[]
         for part in str(args.shards).split(","):
@@ -228,7 +332,7 @@ def main(argv=None):
         if sharded:
             shard_payload={**scores,"problem_ids":problem_ids,**provenance,"n_cal":len(items),"sha256_overlap_count":overlap}
             out.write_text(json.dumps(shard_payload,indent=2)+"\n");print(json.dumps({"shard_idx":args.shard_idx,"num_shards":args.num_shards,"n_items":len(problem_ids),"n_cal":len(items),"sha256_overlap_count":overlap,"output":str(out)},indent=2));return 0
-        res=fit_calibration(items,test,scores=scores,out_path=out,model=args.model,dataset=args.dataset);print(json.dumps(res,indent=2));return 0
+        res=fit_calibration(items,test,scores=scores,out_path=out,model=args.model,dataset=args.dataset,dtype=args.dtype,max_tokens=int(args.max_tokens),seed=int(args.seed),prompt_sha256=prompt_sha256);print(json.dumps(res,indent=2));return 0
     if args.command=="health-check":
         rows=load_dataset("gsm8k","test",data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir,limit=args.limit); report={}
         predictions={}; tested_dtypes=[]
@@ -298,21 +402,35 @@ def main(argv=None):
         if recommended is None:
             raise RuntimeError(f"health-check failed for all tested dtypes: {tested_dtypes}")
         print(json.dumps(report,indent=2));return 0
+    if args.num_shards<1:raise ValueError("--num-shards must be >= 1")
+    if not (0<=args.shard_idx<args.num_shards):raise ValueError("--shard-idx must satisfy 0 <= shard_idx < num_shards")
     rows=load_dataset(args.dataset,args.split,data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir,limit=args.limit)
+    if args.num_shards>1:
+        rows=[item for idx,item in enumerate(rows) if idx%args.num_shards==args.shard_idx]
     calibrated={"veri_stop","deer","deepconf","spec_compress"}
     cal=_json(args.calibration)
+    prompt_sha256=hashlib.sha256(f"{args.dataset}\n{MATH_SYSTEM_PROMPT}".encode("utf-8")).hexdigest()
     if args.method in calibrated:
         if not args.calibration or not cal:raise ValueError(f"{args.method} requires --calibration")
         if cal.get("model")!=args.model or cal.get("dataset")!=args.dataset:raise ValueError("calibration model/dataset mismatch")
-    prompt_sha256=hashlib.sha256(f"{args.dataset}\n{MATH_SYSTEM_PROMPT}".encode("utf-8")).hexdigest()
+        if cal.get("dtype") is not None and cal.get("dtype")!=args.dtype:
+            raise ValueError(f"calibration dtype mismatch: expected {args.dtype!r}, got {cal.get('dtype')!r}")
+        if cal.get("max_tokens") is not None and int(cal.get("max_tokens"))!=int(args.max_tokens):
+            raise ValueError(f"calibration max_tokens mismatch: expected {int(args.max_tokens)}, got {cal.get('max_tokens')!r}")
+        if cal.get("prompt_sha256") is not None and str(cal.get("prompt_sha256"))!=prompt_sha256:
+            raise ValueError(f"calibration prompt_sha256 mismatch: expected {prompt_sha256!r}, got {cal.get('prompt_sha256')!r}")
     cal_sha256=hashlib.sha256(Path(args.calibration).read_bytes()).hexdigest() if args.calibration and Path(args.calibration).exists() else None
-    out=Path(args.output);writer=TelemetryWriter(out,meta={"method":args.method,"model":args.model,"dtype":args.dtype,"dataset":args.dataset,"split":args.split,"seed":args.seed,"batch_size":args.batch_size,"max_tokens":int(args.max_tokens),"prompt_sha256":prompt_sha256,"n_total":len(rows),"calibration_path":str(args.calibration or ""),"calibration_sha256":cal_sha256,"ablations":{"depth":args.ablate_no_depth_stop,"width":args.ablate_no_width_realloc,"contrastive":args.ablate_no_contrastive_verify,"slot_compaction":args.ablate_no_slot_compaction},"git_commit":os.popen("git rev-parse HEAD 2>/dev/null").read().strip(),"hyperparams":{"max_tokens":args.max_tokens}},diagnostics={"calibration":cal},resume=args.resume)
+    eval_meta={"method":args.method,"model":args.model,"dtype":args.dtype,"dataset":args.dataset,"split":args.split,"seed":args.seed,"batch_size":args.batch_size,"max_tokens":int(args.max_tokens),"prompt_sha256":prompt_sha256,"n_total":len(rows),"calibration_path":str(args.calibration or ""),"calibration_sha256":cal_sha256,"ablations":{"depth":args.ablate_no_depth_stop,"width":args.ablate_no_width_realloc,"contrastive":args.ablate_no_contrastive_verify,"slot_compaction":args.ablate_no_slot_compaction,"truncation_rescue":args.ablate_no_truncation_rescue},"git_commit":os.popen("git rev-parse HEAD 2>/dev/null").read().strip(),"hyperparams":{"max_tokens":args.max_tokens}}
+    if args.num_shards>1:
+        eval_meta["num_shards"]=int(args.num_shards)
+        eval_meta["shard_idx"]=int(args.shard_idx)
+    out=Path(args.output);writer=TelemetryWriter(out,meta=eval_meta,diagnostics={"calibration":cal},resume=args.resume)
     done={x.get("problem_id") for x in writer.rows};engine=_engine(args)
     writer.meta["n_params"]=sum(p.numel() for p in engine.model.parameters())
     for item in rows:
         if item["problem_id"] in done:continue
         reset_peak_hbm();start=time.perf_counter()
-        result=run_method(item,engine,args.method,dataset=args.dataset,seed=args.seed,calibration=cal,max_tokens=args.max_tokens,ablate_no_depth_stop=args.ablate_no_depth_stop,ablate_no_width_realloc=args.ablate_no_width_realloc,ablate_no_contrastive_verify=args.ablate_no_contrastive_verify,ablate_no_slot_compaction=args.ablate_no_slot_compaction)
+        result=run_method(item,engine,args.method,dataset=args.dataset,seed=args.seed,calibration=cal,max_tokens=args.max_tokens,ablate_no_depth_stop=args.ablate_no_depth_stop,ablate_no_width_realloc=args.ablate_no_width_realloc,ablate_no_contrastive_verify=args.ablate_no_contrastive_verify,ablate_no_slot_compaction=args.ablate_no_slot_compaction,ablate_no_truncation_rescue=args.ablate_no_truncation_rescue)
         elapsed=time.perf_counter()-start
         kind="arc_c" if args.dataset=="arc_c" else "math";gold=str(item.get("gold_answer",item.get("answer","")));converge=None
         if result.traces and hasattr(engine,"tokenizer"):

@@ -128,8 +128,10 @@ class TelemetryTests(unittest.TestCase):
   from tts_budget.engine import TraceRecord
   class FakeTok:
    def decode(self,ids,**kw):return '\\boxed{42}'
+  class FakeParam:
+   def numel(self):return 1
   class FakeModel:
-   def parameters(self):return []
+   def parameters(self):return [FakeParam()]
   class FakeEngine:
    model=FakeModel();tokenizer=FakeTok()
    def generate_records(self,prompt,max_new_tokens=512,temperature=0.,num_return_sequences=1,seed=None,enable_slot_compaction=True):
@@ -250,6 +252,10 @@ class TelemetryTests(unittest.TestCase):
     self.assertEqual(merged_cal['n_cal'],250)
     self.assertEqual(merged_cal['sha256_overlap_count'],0)
     self.assertEqual(single_cal,merged_cal)
+    for k in ('auroc_conf_vs_correct','auroc_margin_vs_correct','ece','brier_score'):
+     self.assertIn(k,merged_cal)
+     self.assertAlmostEqual(merged_cal[k],single_cal[k])
+    self.assertGreater(merged_cal['auroc_conf_vs_correct'],0.5)
     # Missing shard rejection (<250 unique problem_ids)
     with self.assertRaises(ValueError):
      cli.main(['merge-calibration','--shards',','.join(shard_paths[:7]),'--dataset','math500','--model','m','--output',str(d/'bad_missing.json')])
@@ -352,3 +358,290 @@ class TelemetryTests(unittest.TestCase):
   self.assertEqual(arc_msgs[0]['role'],'user')
   custom_msgs=json.loads(eng.format_prompt('Hello',system_prompt='Custom'))
   self.assertEqual(custom_msgs[0],{'role':'system','content':'Custom'})
+ def test_compare_paired_and_unpaired_premature_exit_error_rate(self):
+  import tts_budget.cli as cli
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d);run_dir=d/'cand';base_dir=d/'base'
+   wc=TelemetryWriter(run_dir,{'method':'veri_stop','seed':0})
+   wb=TelemetryWriter(base_dir,{'method':'sc8','seed':0})
+   # p0: stopped & wrong, base wrong -> unpaired only
+   # p1: stopped & wrong, base correct -> both paired and unpaired
+   # p2: not stopped & correct, base correct -> neither
+   # p3: stopped & correct, base wrong -> neither
+   wc.write_problem({'problem_id':'p0','depth_stopped':True,'width_early_exited':False,'correct':False,'total_generated_tokens':10})
+   wb.write_problem({'problem_id':'p0','correct':False,'total_generated_tokens':20})
+   wc.write_problem({'problem_id':'p1','depth_stopped':False,'width_early_exited':True,'correct':False,'total_generated_tokens':10})
+   wb.write_problem({'problem_id':'p1','correct':True,'total_generated_tokens':20})
+   wc.write_problem({'problem_id':'p2','depth_stopped':False,'width_early_exited':False,'correct':True,'total_generated_tokens':10})
+   wb.write_problem({'problem_id':'p2','correct':True,'total_generated_tokens':20})
+   wc.write_problem({'problem_id':'p3','depth_stopped':True,'width_early_exited':False,'correct':True,'total_generated_tokens':10})
+   wb.write_problem({'problem_id':'p3','correct':False,'total_generated_tokens':20})
+   wc.finalize();wb.finalize()
+   rc=cli.main(['compare','--run-dir',str(run_dir),'--baseline-dir',str(base_dir)])
+   self.assertEqual(rc,0)
+   summ=json.loads((run_dir/'summary.json').read_text())
+   cmp_res=summ['paired_stats_vs_baselines']['base']
+   self.assertAlmostEqual(cmp_res['paired_premature_exit_error_rate'],0.25)
+   self.assertAlmostEqual(cmp_res['unpaired_premature_exit_error_rate'],0.50)
+   self.assertAlmostEqual(cmp_res['premature_exit_error_rate'],0.25)
+   diag=json.loads((run_dir/'layer_diagnostics.json').read_text())
+   self.assertAlmostEqual(diag['overthinking_dynamics']['premature_exit_error_rate'],0.25)
+ def test_sharded_eval_and_merge_eval_end_to_end(self):
+  from unittest.mock import patch
+  import tts_budget.cli as cli
+  from tts_budget.engine import TraceRecord
+  rows=[{'problem_id':f'm_{i}','problem':f'Compute {i}+1','gold_answer':str(i+1),'answer':str(i+1),'difficulty_level':1} for i in range(12)]
+  class FakeTok:
+   def decode(self,ids,**kw):return '\\boxed{1}'
+  class FakeParam:
+   def numel(self):return 1
+  class FakeModel:
+   def parameters(self):return [FakeParam()]
+  class FakeEngine:
+   model=FakeModel();tokenizer=FakeTok()
+   def generate_records(self,prompt,max_new_tokens=512,temperature=0.,num_return_sequences=1,seed=None,enable_slot_compaction=True):
+    num=int(prompt.split()[1].split('+')[0])
+    return [TraceRecord([1,2],f'\\boxed{{{num+1}}}',2,prefill_tokens=5,per_token_entropy=[.1,.1],per_token_conf=[4.,4.],per_token_margin=[2.,2.],per_token_top1_prob=[.9,.9]) for _ in range(num_return_sequences)]
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d)
+   shard_dirs=[d/f'shard_{i}' for i in range(4)]
+   merged_dir=d/'merged'
+   with patch.object(cli,'load_dataset',lambda *a,**k:rows),patch.object(cli,'_engine',lambda a:FakeEngine()):
+    for i,sd in enumerate(shard_dirs):
+     rc=cli.main(['eval','--dataset','math500','--split','test','--method','greedy','--num-shards','4','--shard-idx',str(i),'--output',str(sd)])
+     self.assertEqual(rc,0)
+    rc_m=cli.main(['merge-eval','--shards',str(d/'shard_*'),'--dataset','math500','--split','test','--output',str(merged_dir)])
+    self.assertEqual(rc_m,0)
+    merged_rows=[json.loads(l) for l in (merged_dir/'metrics.jsonl').read_text().splitlines() if l.strip()]
+    self.assertEqual([r['problem_id'] for r in merged_rows],[r['problem_id'] for r in rows])
+    summ=json.loads((merged_dir/'summary.json').read_text())
+    self.assertEqual(summ['meta']['n_total'],12)
+    self.assertEqual(summ['overall']['accuracy'],1.0)
+    self.assertNotIn('num_shards',json.loads((merged_dir/'run_meta.json').read_text()))
+    # Missing shard fails closed
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(str(s) for s in shard_dirs[:3]),'--dataset','math500','--split','test','--output',str(d/'bad_missing')])
+    # Provenance mismatch fails closed
+    bad_prov=d/'bad_prov_shard'
+    import shutil
+    shutil.copytree(shard_dirs[0],bad_prov)
+    meta=json.loads((bad_prov/'run_meta.json').read_text());meta['seed']=99
+    (bad_prov/'run_meta.json').write_text(json.dumps(meta))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join([str(bad_prov)]+[str(s) for s in shard_dirs[1:]]),'--dataset','math500','--split','test','--output',str(d/'bad_prov_out')])
+    # Duplicate problem_id fails closed
+    bad_dup=d/'bad_dup_shard'
+    shutil.copytree(shard_dirs[1],bad_dup)
+    dup_line=(shard_dirs[0]/'metrics.jsonl').read_text().splitlines()[0]
+    with (bad_dup/'metrics.jsonl').open('a') as f:f.write(dup_line+'\n')
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join([str(shard_dirs[0]),str(bad_dup),str(shard_dirs[2]),str(shard_dirs[3])]),'--dataset','math500','--split','test','--output',str(d/'bad_dup_out')])
+ def test_telemetry_resume_fail_closed_ordering_and_integrity(self):
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d)
+   base_meta={'method':'greedy','model':'m','dataset':'math500','split':'test','seed':0,'dtype':'float16','batch_size':1,'max_tokens':512,'prompt_sha256':'a'*64,'ablations':{},'calibration_path':'','calibration_sha256':None}
+   w=TelemetryWriter(d,base_meta,resume=False)
+   w.write_problem({'problem_id':'p0','correct':True,'total_generated_tokens':10})
+   mp=d/'metrics.jsonl'
+   raw_with_bad_tail=mp.read_text()+'{"problem_id":"p1", truncated\n'
+   mp.write_text(raw_with_bad_tail)
+   # Identity mismatch MUST fail BEFORE rewriting metrics.jsonl.
+   bad_meta=dict(base_meta,seed=99)
+   with self.assertRaises(ValueError):
+    TelemetryWriter(d,bad_meta,resume=True)
+   self.assertEqual(mp.read_text(),raw_with_bad_tail)
+   # Missing run_meta.json MUST fail BEFORE rewriting metrics.jsonl.
+   saved_rm=(d/'run_meta.json').read_text()
+   (d/'run_meta.json').unlink()
+   with self.assertRaises(ValueError):
+    TelemetryWriter(d,base_meta,resume=True)
+   self.assertEqual(mp.read_text(),raw_with_bad_tail)
+   (d/'run_meta.json').write_text(saved_rm)
+   # Final malformed line IS dropped when identity matches.
+   w2=TelemetryWriter(d,base_meta,resume=True)
+   self.assertEqual([r['problem_id'] for r in w2.rows],['p0'])
+   # Interior malformed JSON line raises ValueError.
+   mp.write_text(json.dumps({'problem_id':'p0'})+'\n{bad interior\n'+json.dumps({'problem_id':'p2'})+'\n')
+   with self.assertRaises(ValueError):
+    TelemetryWriter(d,base_meta,resume=True)
+   # Duplicate problem_id raises ValueError.
+   mp.write_text(json.dumps({'problem_id':'p0'})+'\n'+json.dumps({'problem_id':'p0'})+'\n')
+   with self.assertRaises(ValueError):
+    TelemetryWriter(d,base_meta,resume=True)
+ def test_merge_eval_strict_provenance_and_diagnostics(self):
+  import shutil
+  from unittest.mock import patch
+  import tts_budget.cli as cli
+  from tts_budget.engine import TraceRecord
+  rows=[{'problem_id':f'm_{i}','problem':f'Compute {i}+1','gold_answer':str(i+1),'answer':str(i+1),'difficulty_level':1} for i in range(4)]
+  class FakeTok:
+   def decode(self,ids,**kw):return '\\boxed{1}'
+  class FakeParam:
+   def numel(self):return 1
+  class FakeModel:
+   def parameters(self):return [FakeParam()]
+  class FakeEngine:
+   model=FakeModel();tokenizer=FakeTok()
+   def generate_records(self,prompt,max_new_tokens=512,temperature=0.,num_return_sequences=1,seed=None,enable_slot_compaction=True):
+    num=int(prompt.split()[1].split('+')[0])
+    return [TraceRecord([1,2],f'\\boxed{{{num+1}}}',2,prefill_tokens=5,per_token_entropy=[.1,.1],per_token_conf=[4.,4.],per_token_margin=[2.,2.],per_token_top1_prob=[.9,.9]) for _ in range(num_return_sequences)]
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d)
+   shard_dirs=[d/f'shard_{i}' for i in range(2)]
+   with patch.object(cli,'load_dataset',lambda *a,**k:rows),patch.object(cli,'_engine',lambda a:FakeEngine()):
+    for i,sd in enumerate(shard_dirs):
+     rc=cli.main(['eval','--dataset','math500','--split','test','--method','greedy','--num-shards','2','--shard-idx',str(i),'--output',str(sd)])
+     self.assertEqual(rc,0)
+    def copy_shards(tag):
+     out=[d/f'{tag}_0',d/f'{tag}_1']
+     for src,dst in zip(shard_dirs,out):shutil.copytree(src,dst)
+     return out
+    # Missing required provenance key in run_meta.json
+    s_miss=copy_shards('miss_key')
+    rm=json.loads((s_miss[0]/'run_meta.json').read_text());del rm['prompt_sha256']
+    (s_miss[0]/'run_meta.json').write_text(json.dumps(rm))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(map(str,s_miss)),'--dataset','math500','--split','test','--output',str(d/'o1')])
+    # Non-nullable provenance key empty/None
+    s_empty=copy_shards('empty_key')
+    rm=json.loads((s_empty[1]/'run_meta.json').read_text());rm['dtype']=''
+    (s_empty[1]/'run_meta.json').write_text(json.dumps(rm))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(map(str,s_empty)),'--dataset','math500','--split','test','--output',str(d/'o2')])
+    # Missing shard summary.json
+    s_nosum=copy_shards('nosum')
+    (s_nosum[1]/'summary.json').unlink()
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(map(str,s_nosum)),'--dataset','math500','--split','test','--output',str(d/'o3')])
+    # Missing shard-0 layer_diagnostics.json
+    s_nodiag=copy_shards('nodiag')
+    (s_nodiag[0]/'layer_diagnostics.json').unlink()
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(map(str,s_nodiag)),'--dataset','math500','--split','test','--output',str(d/'o4')])
+    # Inconsistent meta.n_params across shards
+    s_np=copy_shards('np')
+    sm=json.loads((s_np[1]/'summary.json').read_text());sm['meta']['n_params']=123
+    (s_np[1]/'summary.json').write_text(json.dumps(sm))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(map(str,s_np)),'--dataset','math500','--split','test','--output',str(d/'o5')])
+   # Calibrated method missing calibration dict in shard-0 layer_diagnostics.json
+    s_cal=copy_shards('cal_empty')
+    for sd in s_cal:
+     rm=json.loads((sd/'run_meta.json').read_text());rm['method']='veri_stop';rm['calibration_sha256']='a'*64
+     (sd/'run_meta.json').write_text(json.dumps(rm))
+    ld=json.loads((s_cal[0]/'layer_diagnostics.json').read_text());ld['calibration']={}
+    (s_cal[0]/'layer_diagnostics.json').write_text(json.dumps(ld))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(map(str,s_cal)),'--dataset','math500','--split','test','--output',str(d/'o6')])
+    # Strict non-null/type validation on seed, max_tokens, ablations, calibration_sha256, and n_params <= 0
+    for field,bad_val in (('seed',None),('seed',True),('max_tokens',None),('max_tokens',0),('max_tokens',False),('ablations',None),('ablations',[]),('ablations',{}),('ablations',{'depth':'false','width':False,'contrastive':False,'truncation_rescue':False,'slot_compaction':False}),('prompt_sha256','bogus'),('calibration_sha256','bogus')):
+     s_bad=copy_shards(f'bad_{field}_{type(bad_val).__name__}_{abs(hash(str(bad_val)))}')
+     rm=json.loads((s_bad[0]/'run_meta.json').read_text());rm[field]=bad_val
+     (s_bad[0]/'run_meta.json').write_text(json.dumps(rm))
+     with self.assertRaises(ValueError):
+      cli.main(['merge-eval','--shards',','.join(map(str,s_bad)),'--dataset','math500','--split','test','--output',str(d/f'o_bad_{field}_{abs(hash(str(bad_val)))}')])
+    for bad_cal in (None,'','   ','bogus'):
+     s_bad_cal=copy_shards(f'bad_cal_{repr(bad_cal).replace(" ","s")}')
+     for sd in s_bad_cal:
+      rm=json.loads((sd/'run_meta.json').read_text());rm['method']='veri_stop';rm['calibration_sha256']=bad_cal
+      (sd/'run_meta.json').write_text(json.dumps(rm))
+     with self.assertRaises(ValueError):
+      cli.main(['merge-eval','--shards',','.join(map(str,s_bad_cal)),'--dataset','math500','--split','test','--output',str(d/'o_bad_cal')])
+    s_np0=copy_shards('np_zero')
+    for sd in s_np0:
+     sm=json.loads((sd/'summary.json').read_text());sm['meta']['n_params']=0
+     (sd/'summary.json').write_text(json.dumps(sm))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(map(str,s_np0)),'--dataset','math500','--split','test','--output',str(d/'o_np0')])
+ def test_telemetry_resume_missing_trailing_newline(self):
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d)
+   base_meta={'method':'greedy','model':'m','dataset':'math500','split':'test','seed':0,'dtype':'float16','batch_size':1,'max_tokens':512,'prompt_sha256':'a'*64,'ablations':{},'calibration_path':'','calibration_sha256':None}
+   w=TelemetryWriter(d,base_meta,resume=False)
+   w.write_problem({'problem_id':'p0','correct':True,'total_generated_tokens':10})
+   mp=d/'metrics.jsonl'
+   mp.write_text(mp.read_text(encoding='utf-8').rstrip('\n'),encoding='utf-8')
+   self.assertFalse(mp.read_text(encoding='utf-8').endswith('\n'))
+   w2=TelemetryWriter(d,base_meta,resume=True)
+   self.assertTrue(mp.read_text(encoding='utf-8').endswith('\n'))
+   w2.write_problem({'problem_id':'p1','correct':False,'total_generated_tokens':5})
+   lines=[l for l in mp.read_text(encoding='utf-8').splitlines() if l.strip()]
+   self.assertEqual(len(lines),2)
+   self.assertEqual([json.loads(l)['problem_id'] for l in lines],['p0','p1'])
+ def test_launcher_is_merged_complete_checks(self):
+  import hashlib, re, subprocess
+  repo=Path(__file__).resolve().parents[1]
+  for script_name in ('run_910b_8npu_full_llama8b.sh','run_910b_8npu_full_qwen7b.sh'):
+   text=(repo/'scripts'/script_name).read_text(encoding='utf-8')
+   m=re.search(r'is_merged_complete\(\) \{.*?\nEOF\n\}',text,re.S)
+   self.assertIsNotNone(m,script_name)
+   fn_body=m.group(0)
+   with tempfile.TemporaryDirectory() as d:
+    d=Path(d)
+    cal=d/'cal.json';cal.write_text('{"tau":0.5}\n',encoding='utf-8')
+    cal_sha=hashlib.sha256(cal.read_bytes()).hexdigest()
+    out_dir=d/'run';out_dir.mkdir()
+    def make_meta(abl=None,csha=cal_sha):
+     if abl is None:
+      abl={'depth':False,'width':False,'contrastive':False,'truncation_rescue':False,'slot_compaction':False}
+     return {'meta':{'model':'M','dtype':'float16','dataset':'math500','split':'test','method':'veri_stop','seed':0,'max_tokens':512,'n_total':500,'ablations':abl,'calibration_sha256':csha}}
+    def run_check(extra_flag='',cal_arg=None):
+     cmd=['bash','-c',f'PY={sys.executable!r}\nMODEL=M\nDTYPE=float16\n{fn_body}\nis_merged_complete "$@"','_',str(out_dir),'math500','veri_stop','0','512',str(cal_arg if cal_arg is not None else cal),extra_flag]
+     return subprocess.run(cmd,capture_output=True,text=True).returncode
+    rows=[{'problem_id':f'm_{i}'} for i in range(500)]
+    (out_dir/'metrics.jsonl').write_text('\n'.join(json.dumps(r) for r in rows)+'\n',encoding='utf-8')
+    (out_dir/'summary.json').write_text(json.dumps(make_meta()),encoding='utf-8')
+    self.assertEqual(run_check(),0,script_name)
+    # Duplicate problem_id rejected
+    dup_rows=rows[:-1]+[{'problem_id':'m_0'}]
+    (out_dir/'metrics.jsonl').write_text('\n'.join(json.dumps(r) for r in dup_rows)+'\n',encoding='utf-8')
+    self.assertNotEqual(run_check(),0,script_name)
+    # Empty problem_id rejected
+    empty_rows=rows[:-1]+[{'problem_id':''}]
+    (out_dir/'metrics.jsonl').write_text('\n'.join(json.dumps(r) for r in empty_rows)+'\n',encoding='utf-8')
+    self.assertNotEqual(run_check(),0,script_name)
+    # Restore valid metrics
+    (out_dir/'metrics.jsonl').write_text('\n'.join(json.dumps(r) for r in rows)+'\n',encoding='utf-8')
+    # Ablations mismatch rejected; matching ablation accepted
+    self.assertNotEqual(run_check(extra_flag='--ablate-no-depth-stop'),0,script_name)
+    (out_dir/'summary.json').write_text(json.dumps(make_meta(abl={'depth':True,'width':False,'contrastive':False,'truncation_rescue':False,'slot_compaction':False})),encoding='utf-8')
+    self.assertEqual(run_check(extra_flag='--ablate-no-depth-stop'),0,script_name)
+    # Calibration sha256 mismatch rejected
+    (out_dir/'summary.json').write_text(json.dumps(make_meta(csha='0'*64)),encoding='utf-8')
+    self.assertNotEqual(run_check(),0,script_name)
+ def test_calibration_provenance_persistence_and_eval_check(self):
+  from unittest.mock import patch
+  import tts_budget.cli as cli
+  from tts_budget.calibration import fit_calibration
+  from tts_budget.engine import MATH_SYSTEM_PROMPT
+  import hashlib
+  cal_items=[{'problem_id':f'c{i}','problem':f'cal question {i}','gold_answer':'1'} for i in range(250)]
+  test_items=[{'problem_id':f't{i}','problem':f'test question {i}','gold_answer':'2'} for i in range(5)]
+  scores={'confidence':[0.9]*250,'correct':[True]*250,'margin':[1.0]*250}
+  good_psha=hashlib.sha256(f'math500\n{MATH_SYSTEM_PROMPT}'.encode('utf-8')).hexdigest()
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d)
+   cal_path=d/'cal_prov.json'
+   res=fit_calibration(cal_items,test_items,scores=scores,out_path=cal_path,model='m',dataset='math500',dtype='float16',max_tokens=512,seed=42,prompt_sha256=good_psha)
+   self.assertEqual(res['dtype'],'float16')
+   self.assertEqual(res['max_tokens'],512)
+   self.assertEqual(res['seed'],42)
+   self.assertEqual(res['prompt_sha256'],good_psha)
+   # Mismatched dtype/max_tokens/prompt_sha256 rejected by eval
+   with patch.object(cli,'load_dataset',lambda *a,**k:test_items):
+    with self.assertRaises(ValueError):
+     cli.main(['eval','--model','m','--dtype','float32','--dataset','math500','--method','veri_stop','--max-tokens','512','--calibration',str(cal_path),'--output',str(d/'e1')])
+    with self.assertRaises(ValueError):
+     cli.main(['eval','--model','m','--dtype','float16','--dataset','math500','--method','veri_stop','--max-tokens','256','--calibration',str(cal_path),'--output',str(d/'e2')])
+    bad_psha_cal=d/'cal_bad_psha.json'
+    bad_data=json.loads(cal_path.read_text());bad_data['prompt_sha256']='0'*64
+    bad_psha_cal.write_text(json.dumps(bad_data))
+    with self.assertRaises(ValueError):
+     cli.main(['eval','--model','m','--dtype','float16','--dataset','math500','--method','veri_stop','--max-tokens','512','--calibration',str(bad_psha_cal),'--output',str(d/'e3')])
+    # Legacy calibration file without optional keys remains compatible
+    legacy_cal=d/'cal_legacy.json'
+    legacy_data={'model':'m','dataset':'math500','tau_depth':0.9,'tau_width':0.9}
+    legacy_cal.write_text(json.dumps(legacy_data))
+    with patch.object(cli,'_engine',side_effect=RuntimeError('reached_engine')):
+     with self.assertRaisesRegex(RuntimeError,'reached_engine'):
+      cli.main(['eval','--model','m','--dtype','float16','--dataset','math500','--method','veri_stop','--max-tokens','512','--calibration',str(legacy_cal),'--output',str(d/'e4')])

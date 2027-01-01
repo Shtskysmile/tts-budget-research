@@ -40,7 +40,7 @@ def _risk_threshold(scores,errors,delta,alpha=0.05):
         else:break
     return chosen
 
-def fit_calibration(cal_items,test_items=None,*,scores=None,delta=.04,n_cal=None,out_path="calibration.json",model="unknown",dataset="unknown"):
+def fit_calibration(cal_items,test_items=None,*,scores=None,delta=.04,n_cal=None,out_path="calibration.json",model="unknown",dataset="unknown",dtype=None,max_tokens=None,seed=None,prompt_sha256=None):
     if len(cal_items)!=250:raise ValueError(f"calibration requires exactly 250 training examples, got {len(cal_items)}")
     if test_items is None:raise ValueError("disjoint test items are required to certify calibration leakage")
     overlap=assert_zero_overlap(cal_items,test_items)
@@ -55,6 +55,10 @@ def fit_calibration(cal_items,test_items=None,*,scores=None,delta=.04,n_cal=None
     deer_errors=[bool(x) for x in raw_deer_errors[:n]] if (raw_deer_errors is not None and len(raw_deer_errors)>=n) else errors
     result={"model":model,"dataset":dataset,"n_cal":len(cal_items) if n_cal is None else int(n_cal),"delta":float(delta),"sha256_overlap_count":overlap,
       "tau_depth":_risk_threshold(s.get("depth_confidence",confidence),depth_errors,delta),"tau_width":_risk_threshold(s.get("width_confidence",confidence),width_errors,delta),"deepconf_s":_quantile(s.get("deepconf",confidence),.25),"deer_lambda":_risk_threshold(s.get("deer",confidence),deer_errors,delta),"margin_tau":_quantile(s.get("margin",[0.]*n),.25),**calibration_metrics(confidence,correct)}
+    if dtype is not None:result["dtype"]=dtype
+    if max_tokens is not None:result["max_tokens"]=int(max_tokens)
+    if seed is not None:result["seed"]=int(seed)
+    if prompt_sha256 is not None:result["prompt_sha256"]=str(prompt_sha256)
     margins=s.get("margin",[]);result["auroc_margin_vs_correct"]=_auc(margins,correct) if len(margins)>=n else .5
     result["premature_exit_error_rate"]=sum(errors)/n
     result["depth_premature_exit_error_rate"]=sum(depth_errors)/n
@@ -65,10 +69,10 @@ def fit_calibration(cal_items,test_items=None,*,scores=None,delta=.04,n_cal=None
 
 _SCORE_KEYS=("confidence","depth_confidence","width_confidence","deepconf","deer","margin","correct","depth_errors","width_errors","deer_errors")
 
-def merge_calibration_shards(shard_paths,cal_items,test_items,*,model,dataset,delta=.04,seed=None,out_path="calibration.json",expected_n_cal=250):
+def merge_calibration_shards(shard_paths,cal_items,test_items,*,model,dataset,delta=.04,dtype=None,max_tokens=None,seed=None,prompt_sha256=None,out_path="calibration.json",expected_n_cal=250):
     if not shard_paths:raise ValueError("at least one calibration shard file is required")
     if len(cal_items)!=expected_n_cal:raise ValueError(f"calibration requires exactly {expected_n_cal} training examples, got {len(cal_items)}")
-    by_pid={};expected_num_shards=None;seen_shard_indices=set();expected_dtype=None;expected_max_tokens=None;expected_seed=int(seed) if seed is not None else None;expected_prompt_sha256=None
+    by_pid={};expected_num_shards=None;seen_shard_indices=set();expected_dtype=dtype;expected_max_tokens=int(max_tokens) if max_tokens is not None else None;expected_seed=int(seed) if seed is not None else None;expected_prompt_sha256=str(prompt_sha256).strip() if prompt_sha256 is not None else None
     for raw_path in shard_paths:
         p=Path(raw_path)
         if not p.exists():raise FileNotFoundError(f"calibration shard not found: {p}")
@@ -131,4 +135,4 @@ def merge_calibration_shards(shard_paths,cal_items,test_items,*,model,dataset,de
         raise ValueError(f"merged shard problem_ids do not match calibration split (missing={len(missing)}, extra={len(extra)})")
     ordered_pids=expected_pids if all(expected_pids) else sorted(by_pid)
     merged_scores={key:[by_pid[pid][key] for pid in ordered_pids] for key in _SCORE_KEYS}
-    return fit_calibration(cal_items,test_items,scores=merged_scores,delta=delta,n_cal=expected_n_cal,out_path=out_path,model=model,dataset=dataset)
+    return fit_calibration(cal_items,test_items,scores=merged_scores,delta=delta,n_cal=expected_n_cal,out_path=out_path,model=model,dataset=dataset,dtype=expected_dtype,max_tokens=expected_max_tokens,seed=expected_seed,prompt_sha256=expected_prompt_sha256)

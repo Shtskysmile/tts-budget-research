@@ -51,20 +51,38 @@ class TelemetryWriter:
     def __init__(self,out_dir,meta=None,diagnostics=None,resume=False):
         self.out=Path(out_dir);self.out.mkdir(parents=True,exist_ok=True);self.meta=dict(meta or {});self.diagnostics=diagnostics or {};self.rows=[];self.log_lines=[];self.path=self.out/"metrics.jsonl"
         self.identity={k:self.meta.get(k) for k in ("method","model","dataset","split","seed","dtype","batch_size","max_tokens","prompt_sha256","ablations","calibration_path","calibration_sha256")}
+        if self.meta.get("num_shards") is not None and int(self.meta.get("num_shards"))>1:
+            self.identity["num_shards"]=int(self.meta["num_shards"])
+            self.identity["shard_idx"]=int(self.meta["shard_idx"])
         if resume and self.path.exists():
-            lines=self.path.read_text().splitlines();valid=[]
-            for line in lines:
-                try:valid.append(json.loads(line))
-                except json.JSONDecodeError:break
-            self.rows=valid
-            # Drop a malformed/incomplete final line before future appends.
-            with self.path.open("w",encoding="utf-8") as f:
-                for row in valid:f.write(json.dumps(row,ensure_ascii=False)+"\n")
-                f.flush()
             hp=self.out/"run_meta.json"
             if not hp.exists():raise ValueError("resume refused: missing run identity metadata")
             old=json.loads(hp.read_text())
             if old!=self.identity:raise ValueError("resume refused: run identity mismatch")
+            raw=self.path.read_text(encoding="utf-8")
+            needs_newline=bool(raw) and not raw.endswith("\n")
+            lines=[line for line in raw.splitlines() if line.strip()]
+            valid=[];seen_pids=set();dropped=False
+            for idx,line in enumerate(lines):
+                try:row=json.loads(line)
+                except json.JSONDecodeError as exc:
+                    if idx==len(lines)-1:
+                        dropped=True
+                        break
+                    raise ValueError(f"resume refused: malformed interior JSON line {idx+1} in {self.path}") from exc
+                if not isinstance(row,dict):
+                    raise ValueError(f"resume refused: non-object JSON line {idx+1} in {self.path}")
+                pid=row.get("problem_id")
+                if pid in seen_pids:
+                    raise ValueError(f"resume refused: duplicate problem_id {pid!r} in {self.path}")
+                seen_pids.add(pid)
+                valid.append(row)
+            self.rows=valid
+            # Drop a malformed/incomplete final line or normalize a missing trailing newline before future appends.
+            if dropped or needs_newline:
+                with self.path.open("w",encoding="utf-8") as f:
+                    for row in valid:f.write(json.dumps(row,ensure_ascii=False)+"\n")
+                    f.flush()
         else:
             self.path.write_text("");(self.out/"run_meta.json").write_text(json.dumps(self.identity,sort_keys=True,indent=2)+"\n")
         self.log("[START] run initialized")

@@ -190,6 +190,7 @@ def _call_online(engine, prompt, n, budget, temp, seed, compact, callback, chunk
 def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, calibration=None,
                ablate_no_depth_stop=False, ablate_no_width_realloc=False,
                ablate_no_contrastive_verify=False, ablate_no_slot_compaction=False,
+               ablate_no_truncation_rescue=False,
                max_tokens=1024, **kwargs):
     if method not in METHODS:
         raise ValueError(f"unknown method: {method}")
@@ -372,7 +373,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
                 else: traces.extend(third["traces"])
         depth = bool(depth_stop_rows)
         # Truncation Rescue: extract answers from traces that hit max_tokens without an explicit answer.
-        if _can_online(engine) and len(traces) <= 8:
+        if (not ablate_no_truncation_rescue) and _can_online(engine) and len(traces) <= 8:
             rescue_idxs = [
                 i for i, tr in enumerate(traces)
                 if (tr.stop_reason == "max_tokens" and not accepted_answers.get(i)
@@ -403,7 +404,8 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
                 if answer: score[answer] = score.get(answer, 0.0) + weight
             pool.sort(key=lambda answer: score.get(answer, 0.0), reverse=True)
         pred_choice = None
-        if len(pool) >= 2 and not ablate_no_contrastive_verify and _can_online(engine):
+        if (len(pool) >= 2 and kwargs.get("enable_contrastive_verify", False)
+                and not ablate_no_contrastive_verify and _can_online(engine)):
             a1, a2 = pool[0], pool[1]
             top_weight = score.get(a1, 0.0)
             second_weight = score.get(a2, 0.0)
