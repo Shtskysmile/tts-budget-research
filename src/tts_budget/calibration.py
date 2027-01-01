@@ -76,7 +76,7 @@ def merge_calibration_shards(shard_paths,cal_items,test_items,*,model,dataset,de
         if data.get("model")!=model:raise ValueError(f"shard model mismatch in {p}: expected {model}, got {data.get('model')}")
         if data.get("dataset")!=dataset:raise ValueError(f"shard dataset mismatch in {p}: expected {dataset}, got {data.get('dataset')}")
         sv=data.get("schema_version")
-        if type(sv) is not int or sv!=2:raise ValueError(f"shard schema_version mismatch in {p}: expected 2, got {sv!r}")
+        if type(sv) is not int or sv!=3:raise ValueError(f"shard schema_version mismatch in {p}: expected 3, got {sv!r}")
         if int(data.get("sha256_overlap_count",-1))!=0:raise ValueError(f"shard overlap check failed in {p}: sha256_overlap_count={data.get('sha256_overlap_count')}")
         ns=data.get("num_shards");si=data.get("shard_idx")
         if ns is None or si is None:raise ValueError(f"shard topology missing num_shards/shard_idx in {p}")

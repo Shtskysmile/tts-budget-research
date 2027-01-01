@@ -34,40 +34,153 @@ class MethodTests(unittest.TestCase):
    model=object()
    def encode(self,prompt): return torch.tensor([[1,2]])
    def prefill_shared_prefix(self,prompt,n): return {}
-   tokenizer=type('Tok',(),{'decode':lambda self,ids,**kw:'work \\boxed{42}'})()
-  calls=[]
-  def run_online(engine,prompt,n,budget,temp,seed,compact,cb,chunk_size=16):
-   calls.append((n,compact))
+   tokenizer=type('Tok',(),{'decode':lambda self,ids,**kw:'work \\boxed{43}' if (ids and ids[0]==0) else 'work \\boxed{42}'})()
+  calls=[]; cur_answers=[]
+  def run_online(engine,prompt,n,budget,temp,seed,compact,cb,chunk_size=64):
+   calls.append((n,compact,chunk_size))
+   # Wave 1 (n=2): disagree ['43', '42'] with high top1_prob on '43' so weighted vote prefers '43'
+   # Wave 2 (n=2): ['43', '42'] so 2/4 tie -> expands to Wave 3 (n=4)
+   # Wave 3 (n=4): ['42', '42', '43', '43'] with close top-2 weights so contrastive verify runs and flips to '42'
+   if n==8:
+    answers=['42']*8
+    probs=[.9]*8
+   elif len(calls)==1:
+    answers=['43','42']
+    probs=[.99,.9]
+   elif len(calls)==2:
+    answers=['43','42']
+    probs=[.99,.9]
+   else:
+    answers=['42','42','43','43']
+    probs=[.9,.9,.99,.99]
+   cur_answers[:]=answers
    stopped=[]
    if cb:
-    for step in (64,80):
-     stopped,_=cb(step,list(range(n)),[[1]*step for _ in range(n)],[[.4]*step for _ in range(n)],[[1.]*32+[.1]*(step-32) for _ in range(n)],[[.1]*step for _ in range(n)],None,None,None)
-   answers=['43','42'] if n==2 else ['42']*n
-   return {'traces':[TraceRecord(list(range(64)),f'\\boxed{{{a}}}',64,per_token_conf=[.5]*64,per_token_top1_prob=[.99 if a=='43' else .1]*64,stopped_early=(i in stopped)) for i,a in enumerate(answers)]}
+    emitted=[[0 if a=='43' else 1]*64 for a in answers]
+    stopped,_=cb(64,list(range(n)),emitted,[[.6]*64 for _ in range(n)],[[1.]*32+[.1]*32 for _ in range(n)],[[.1]*64 for _ in range(n)],None,None,None)
+   return {'traces':[TraceRecord(list(range(64)),f'reasoning tail for {a} \\boxed{{{a}}}',64,per_token_conf=[.6]*64,per_token_top1_prob=[p]*64,stopped_early=(i in stopped)) for i,(a,p) in enumerate(zip(answers,probs))]}
   def probe(*a,**k):
-   return TraceRecord([1],'43}' if a[4]==0 else '42}',1,geom_prob=.99)
+   return TraceRecord([1],f'{cur_answers[a[4]]}}}',1,geom_prob=.99)
   def verify(*a,**k):return TraceRecord([2],'42}',1,geom_prob=.9)
-  def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=16,**kwargs):
+  def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=64,**kwargs):
    return run_online(engine,prompt_ids,n,budget,temp,seed,compact,cb,chunk_size)
-  with patch.object(methods,'_shared_decode',shared),patch.object(methods,'_probe',probe),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2))}),patch.object(methods,'run_kv_shared_probe',verify),patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3]])):
+  with patch.object(methods,'_shared_decode',shared),patch.object(methods,'_probe',probe),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}),patch.object(methods,'run_kv_shared_probe',verify),patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3]])):
    r=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':.9,'tau_depth':.5})
-  self.assertEqual([n for n,_ in calls],[2,6]);self.assertTrue(all(compact for _,compact in calls))
+  self.assertEqual([n for n,_,_ in calls],[2,2,4])
+  self.assertTrue(all(compact for _,compact,_ in calls))
+  self.assertTrue(all(cs==64 for _,_,cs in calls))
   self.assertTrue(r.depth_stopped);self.assertTrue(r.verification_triggered);self.assertTrue(r.verification_flipped_to_correct)
-  self.assertEqual(len(r.traces),8);self.assertGreater(len(r.aux_records),0)
+  self.assertEqual(len(r.traces),8);self.assertEqual(r.width_used,8);self.assertGreater(len(r.aux_records),0)
   self.assertEqual(r.total_generated_tokens,sum(t.num_generated_tokens for t in r.traces)+sum(t.num_generated_tokens for t in r.aux_records))
-  with patch.object(methods,'_shared_decode',shared),patch.object(methods,'_probe',probe),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2))}),patch.object(methods,'run_kv_shared_probe',verify),patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3]])):
+  with patch.object(methods,'_shared_decode',shared),patch.object(methods,'_probe',probe),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}),patch.object(methods,'run_kv_shared_probe',verify),patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3]])):
    calls.clear()
    no_depth=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_depth_stop=True,calibration={'tau_width':.9})
    self.assertFalse(no_depth.depth_stopped)
    calls.clear()
    no_width=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_width_realloc=True,calibration={'tau_width':.9})
-   self.assertEqual([n for n,_ in calls],[8])
+   self.assertEqual([n for n,_,_ in calls],[8])
    calls.clear()
    no_verify=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_contrastive_verify=True,calibration={'tau_width':.9})
    self.assertFalse(no_verify.verification_triggered)
    calls.clear()
    no_compact=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,ablate_no_slot_compaction=True,calibration={'tau_width':.9})
-   self.assertTrue(all(not compact for _,compact in calls))
+   self.assertTrue(all(not compact for _,compact,_ in calls))
+
+ def test_veri_stop_v2_progressive_2_to_4_supermajority_exit(self):
+  import torch
+  import tts_budget.methods as methods
+  from unittest.mock import patch
+  class Online(MockEngine):
+   model=object()
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+   tokenizer=type('Tok',(),{'decode':lambda self,ids,**kw:'step'})()
+  calls=[]
+  def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=64,**kwargs):
+   calls.append((n,chunk_size))
+   # Wave 1 disagrees (['42', '43']), Wave 2 adds ['42', '42'] -> 3/4 supermajority on '42'
+   answers=['42','43'] if len(calls)==1 else ['42','42']
+   return {'traces':[TraceRecord(list(range(64)),f'\\boxed{{{a}}}',64,per_token_conf=[.8]*64,per_token_top1_prob=[.9]*64) for a in answers]}
+  with patch.object(methods,'_shared_decode',shared),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}):
+   r=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':.5,'tau_depth':.99})
+  self.assertEqual(calls,[(2,64),(2,64)])
+  self.assertTrue(r.width_early_exited)
+  self.assertEqual(r.width_used,4)
+  self.assertEqual(len(r.traces),4)
+  self.assertEqual(r.pred_answer,'42')
+  self.assertTrue(r.correct)
+
+ def test_veri_stop_v2_post_boxed_uses_calibrated_probe(self):
+  import torch
+  import tts_budget.methods as methods
+  from unittest.mock import patch
+  class Online(MockEngine):
+   model=object()
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+   tokenizer=type('Tok',(),{'decode':lambda self,ids,**kw:'Finished early \\boxed{42} extra rambling'})()
+  for geom_p, expect_stop in ((.4, False), (.85, True)):
+   probe_called=[]
+   def spy_probe(*a,**k):
+    probe_called.append(a[5])
+    return TraceRecord([1,2],'42}',2,geom_prob=geom_p)
+   stopped_slots=[]
+   def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=64,**kwargs):
+    self.assertEqual(chunk_size,64)
+    st,spent=cb(64,list(range(n)),[[1]*64 for _ in range(n)],[[.8]*64 for _ in range(n)],[[1.]*32+[.1]*32 for _ in range(n)],[[.5]*64 for _ in range(n)],None,None,None)
+    self.assertEqual(spent,2*n)
+    stopped_slots.extend(st)
+    # Second chunk at step=128 must respect max 1 probe per slot.
+    st2,spent2=cb(128,list(range(n)),[[1]*128 for _ in range(n)],[[.8]*128 for _ in range(n)],[[1.]*32+[.1]*96 for _ in range(n)],[[.5]*128 for _ in range(n)],None,None,None)
+    self.assertEqual(st2,[])
+    self.assertEqual(spent2,0)
+    return {'traces':[TraceRecord(list(range(64)),'Finished early \\boxed{42}',64,per_token_conf=[.8]*64,per_token_top1_prob=[.95]*64,stopped_early=(i in st)) for i in range(n)]}
+   with patch.object(methods,'_shared_decode',shared),patch.object(methods,'_probe',spy_probe),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}):
+    r=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=192,calibration={'tau_width':.5,'tau_depth':.7})
+   self.assertEqual(len(probe_called),2)
+   self.assertTrue(all(sfx==methods.VERI_SUFFIX for sfx in probe_called))
+   self.assertEqual(stopped_slots,[0,1] if expect_stop else [])
+   self.assertEqual(r.depth_stopped,expect_stop)
+   self.assertEqual(len(r.aux_records),2)
+   self.assertEqual(r.total_generated_tokens,sum(t.num_generated_tokens for t in r.traces)+sum(t.num_generated_tokens for t in r.aux_records))
+
+ def test_veri_stop_v2_contrastive_prompt_has_tails_and_exact_accounting(self):
+  import torch
+  import tts_budget.methods as methods
+  from unittest.mock import patch
+  class Online(MockEngine):
+   model=object()
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+   tokenizer=type('Tok',(),{'decode':lambda self,ids,**kw:'no box yet'})()
+  captured_suffixes=[]
+  def spy_encode(engine,text):
+   captured_suffixes.append(text)
+   return torch.tensor([[3,4,5,6,7]])
+  def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=64,**kwargs):
+   if n==2 and seed%100==0:
+    answers=['42','43']
+   elif n==2:
+    answers=['42','43']
+   else:
+    answers=['42','42','43','43']
+   return {'traces':[TraceRecord(list(range(64)),f'TAIL_{a}_STEPS_{i} \\boxed{{{a}}}',64,per_token_conf=[.5]*64,per_token_top1_prob=[.9]*64) for i,a in enumerate(answers)]}
+  def verify_probe(*a,**k):
+   return TraceRecord([9,10,11],'42}',3,geom_prob=.95)
+  with patch.object(methods,'_shared_decode',shared),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':11}),patch.object(methods,'run_kv_shared_probe',verify_probe),patch.object(methods,'_encode',spy_encode):
+   r=run_method({'problem':'compute x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':.99,'tau_depth':.99})
+  self.assertTrue(r.verification_triggered)
+  self.assertEqual(len(captured_suffixes),1)
+  sfx=captured_suffixes[0]
+  self.assertIn('Candidate A reasoning tail:',sfx)
+  self.assertIn('Candidate B reasoning tail:',sfx)
+  self.assertIn('TAIL_42_STEPS_',sfx)
+  self.assertIn('TAIL_43_STEPS_',sfx)
+  self.assertEqual(len(r.aux_records),1)
+  self.assertEqual(r.aux_records[0].prefill_tokens,11+5)
+  self.assertEqual(r.aux_records[0].num_generated_tokens,3)
+  self.assertEqual(r.total_generated_tokens,sum(t.num_generated_tokens for t in r.traces)+3)
+  self.assertEqual(r.prefill_tokens,sum(t.prefill_tokens for t in r.traces)+16)
  def test_esc_stops_only_on_unanimity(self):
   class Alternating(MockEngine):
    def generate_records(self,*args,**kw):
@@ -305,3 +418,118 @@ class MethodTests(unittest.TestCase):
   with patch.object(methods,'_run_online',run_deer_online),patch.object(methods,'_probe',lambda *a,**k:TraceRecord([9,10],'42}',2,geom_prob=.99,per_token_top1_prob=[.99,.99])):
    r_deer=run_method({'problem':'x','gold_answer':'42'},Online(),'deer',max_tokens=128,calibration={'deer_lambda':None})
   self.assertEqual(stopped_deer,[]);self.assertFalse(r_deer.depth_stopped)
+
+ def test_veri_stop_post_boxed_rejects_high_entropy_and_respects_budget_and_tau_depth(self):
+  import torch
+  import tts_budget.methods as methods
+  from unittest.mock import patch
+  class Online(MockEngine):
+   model=object()
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+   tokenizer=type('Tok',(),{'decode':lambda self,ids,**kw:'Answer \\boxed{42}'})()
+  stopped_seen=[]; final_step_seen=[]; low_geom_seen=[]; probe_calls=[]
+  def spy_probe(*a,**k):
+   probe_calls.append(a[5])
+   return TraceRecord([1],'42}',1,geom_prob=.2)
+  def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=64,**kwargs):
+   # High conf_hist (>= 10.0) but high entropy (recent_h=2.0 >= prefix_h=ln(2)) must NOT probe or stop.
+   st,spent=cb(64,list(range(n)),[[1]*64 for _ in range(n)],[[12.0]*64 for _ in range(n)],[[2.0]*64 for _ in range(n)],[[.5]*64 for _ in range(n)],None,None,None)
+   stopped_seen.extend(st)
+   self.assertEqual(spent,0)
+   # Final step (step >= budget) must NOT probe or stop even with zero entropy.
+   st_final,spent_final=cb(budget,list(range(n)),[[1]*budget for _ in range(n)],[[12.0]*budget for _ in range(n)],[[0.0]*budget for _ in range(n)],[[.5]*budget for _ in range(n)],None,None,None)
+   final_step_seen.extend(st_final)
+   self.assertEqual(spent_final,0)
+   # Low entropy (0.0 < prefix_h) must still NOT stop when calibrated probe.geom_prob (0.2) < tau_depth (0.5).
+   st_low,spent_low=cb(64,list(range(n)),[[1]*64 for _ in range(n)],[[12.0]*64 for _ in range(n)],[[0.0]*64 for _ in range(n)],[[.5]*64 for _ in range(n)],None,None,None)
+   low_geom_seen.extend(st_low)
+   self.assertEqual(spent_low,n)
+   return {'traces':[TraceRecord(list(range(64)),'Answer \\boxed{42}',64,per_token_conf=[12.0]*64,per_token_top1_prob=[.9]*64,stopped_early=(i in st)) for i in range(n)]}
+  with patch.object(methods,'_shared_decode',shared),patch.object(methods,'_probe',spy_probe),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}):
+   r=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':.99,'tau_depth':.5})
+  self.assertEqual(stopped_seen,[])
+  self.assertEqual(final_step_seen,[])
+  self.assertEqual(low_geom_seen,[])
+  self.assertEqual(len(probe_calls),2)
+  self.assertTrue(all(sfx==methods.VERI_SUFFIX for sfx in probe_calls))
+  self.assertFalse(r.depth_stopped)
+
+ def test_veri_stop_mid_trace_probe_at_192_respects_tau_depth(self):
+  import torch
+  import tts_budget.methods as methods
+  from unittest.mock import patch
+  class Online(MockEngine):
+   model=object()
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+   tokenizer=type('Tok',(),{'decode':lambda self,ids,**kw:'step 1\n\nstep 2 without box'})()
+  for geom_p, expect_stop in ((.4, False), (.85, True)):
+   probe_calls=[]; stopped_seen=[]
+   def spy_probe(*a,**k):
+    probe_calls.append(1)
+    return TraceRecord([9,10],'42}',2,geom_prob=geom_p)
+   def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=64,**kwargs):
+    st,spent=cb(192,list(range(n)),[[1]*192 for _ in range(n)],[[.8]*192 for _ in range(n)],[[1.0]*32+[.2]*160 for _ in range(n)],[[.5]*192 for _ in range(n)],None,None,None)
+    stopped_seen.extend(st)
+    self.assertEqual(spent,2*n)
+    return {'traces':[TraceRecord(list(range(192)),'step 1\n\nstep 2',192,per_token_conf=[.8]*192,per_token_top1_prob=[.9]*192,stopped_early=(i in st)) for i in range(n)]}
+   with patch.object(methods,'_shared_decode',shared),patch.object(methods,'_probe',spy_probe),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}):
+    r=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=256,calibration={'tau_width':.99,'tau_depth':.7})
+   self.assertEqual(len(probe_calls),8)
+   self.assertEqual(bool(stopped_seen),expect_stop)
+   self.assertEqual(r.depth_stopped,expect_stop)
+   self.assertEqual(len(r.aux_records),8)
+   self.assertEqual(r.total_generated_tokens,sum(t.num_generated_tokens for t in r.traces)+sum(t.num_generated_tokens for t in r.aux_records))
+
+ def test_decode_max_tokens_triggers_truncation_rescue(self):
+  import torch
+  import tts_budget.methods as methods
+  from tts_budget.engine import _decode
+  from unittest.mock import patch
+  class TinyConfig:
+   eos_token_id=99
+  class TinyModel:
+   config=TinyConfig()
+   def __call__(self,input_ids,attention_mask=None,position_ids=None,past_key_values=None,use_cache=True,**kw):
+    b,s=input_ids.shape
+    logits=torch.zeros((b,s,100),dtype=torch.float32)
+    logits[:,:,-1]=0.0
+    logits[:,:,5]=10.0  # never emits eos_token_id=99
+    return type('Out',(),{'logits':logits,'past_key_values':((torch.zeros((b,1,1,1)),torch.zeros((b,1,1,1))),)})()
+  tok=type('Tok',(),{'padding_side':'left','eot_token_id':None,'decode':lambda self,ids,**kw:'still thinking no box'})()
+  ids=torch.tensor([[1,2]])
+  mask=torch.ones_like(ids)
+  records,_,_=_decode(TinyModel(),ids,mask,max_new_tokens=6,enable_slot_compaction=True,temperature=0.0,tokenizer=tok)
+  self.assertEqual(len(records),1)
+  self.assertEqual(records[0].num_generated_tokens,6)
+  self.assertEqual(records[0].stop_reason,'max_tokens')
+  self.assertFalse(records[0].stopped_early)
+  class Online(MockEngine):
+   model=TinyModel()
+   tokenizer=tok
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+  def shared(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=64,**kwargs):
+   recs,_,_=_decode(engine.model,prompt_ids.repeat_interleave(n,0),torch.ones((n,prompt_ids.shape[1]),dtype=torch.long),max_new_tokens=6,enable_slot_compaction=compact,temperature=0.0,tokenizer=engine.tokenizer)
+   for rec in recs:
+    rec.text='still thinking no box'
+   return {'traces':recs}
+  def rescue_probe(*a,**k):
+   return TraceRecord([7,8,9],'42}',3,geom_prob=.95)
+  with patch.object(methods,'_shared_decode',shared),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2)),'prefill_tokens':2}),patch.object(methods,'prefill_prefix_tokens',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((1,8),dtype=torch.long),'position_ids':torch.zeros((1,8),dtype=torch.long),'prefill_tokens':8}),patch.object(methods,'run_kv_shared_probe',rescue_probe),patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3,4]])):
+   r=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=6,calibration={'tau_width':.99,'tau_depth':.5})
+  self.assertEqual(len(r.traces),2)
+  self.assertTrue(all(t.stop_reason=='max_tokens' for t in r.traces))
+  self.assertEqual(len(r.aux_records),2)
+  self.assertEqual(sum(t.num_generated_tokens for t in r.aux_records),6)
+  self.assertEqual(r.total_generated_tokens,sum(t.num_generated_tokens for t in r.traces)+6)
+  self.assertEqual(r.pred_answer,'42')
+  self.assertTrue(r.correct)
+
+ def test_guard_passes_fails_closed_when_calibrated_and_key_missing(self):
+  import tts_budget.methods as methods
+  self.assertFalse(methods._guard_passes(0.9,{},"tau_depth",0.5,calibrated=True))
+  self.assertTrue(methods._guard_passes(0.9,{},"tau_depth",0.5,calibrated=False))
+  self.assertTrue(methods._guard_passes(0.9,{"tau_depth":0.5},"tau_depth",0.5,calibrated=True))
+  self.assertFalse(methods._guard_passes(0.9,{"tau_depth":None},"tau_depth",0.5,calibrated=True))

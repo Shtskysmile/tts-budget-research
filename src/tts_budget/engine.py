@@ -176,6 +176,9 @@ def _decode(model,input_ids,attention_mask,max_new_tokens,enable_slot_compaction
             if cpu_stop[i]>=0:
                 r.stop_step=cpu_stop[i];r.stop_reason=reason_buf[i]
                 r.stopped_early=(reason_buf[i] not in ("", "eos"))
+            elif count >= max_new_tokens:
+                r.stop_reason="max_tokens"
+                r.stopped_early=False
         return records,int(events.detach().cpu()) if hasattr(events,"detach") else events,probe_tokens
 
 def batched_decode_with_compaction(model,input_ids,attention_mask,max_new_tokens=128,enable_slot_compaction=True,temperature=0.,chunk_size=16,early_stop_fn=None,online_stop_fn=None,online_stop_reason="online_prune",**kwargs):

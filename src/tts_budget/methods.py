@@ -7,7 +7,7 @@ import re
 from .engine import (ProblemResult, TraceRecord, batched_decode_with_compaction,
                     kv_select, kv_slice, prefill_prefix_tokens, prefill_shared_prefix,
                     run_kv_shared_probe)
-from .parsing import extract_answer, extract_boxed_continuation, answers_equivalent
+from .parsing import extract_answer, extract_boxed_continuation, extract_explicit_answer, answers_equivalent
 
 METHODS = {"greedy", "sc8", "agree_only", "esc", "cisc", "deepconf", "deer", "dynasor", "tale_ep", "veri_stop", "entropy_fork", "spec_compress"}
 DEER_SUFFIX = "\n**Final Answer**\n\nThe final answer is \\boxed{"
@@ -150,13 +150,13 @@ def _mean_max_prob(record):
     return sum(values) / max(1, len(values))
 
 
-def _guard_passes(score, conf, key, default):
-    if key in conf:
-        threshold = conf[key]
-        if threshold is None:
-            return False
-        return score >= threshold
-    return score >= default
+def _guard_passes(score, conf, key, default, *, calibrated=False):
+    if key not in conf:
+        return False if calibrated else score >= default
+    threshold = conf[key]
+    if threshold is None:
+        return False
+    return score >= threshold
 
 
 def _weighted_mean(values):
@@ -195,7 +195,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
         raise ValueError(f"unknown method: {method}")
     sid = int(hashlib.sha256(f"{seed}:{problem.get('problem_id', '')}".encode()).hexdigest()[:8], 16)
     prompt = str(problem.get("problem", "")); kind = "arc_c" if dataset == "arc_c" else "math"
-    conf = calibration or {}; traces = []; depth = width = verify = flipped = False
+    conf = calibration or {}; calibrated = calibration is not None; traces = []; depth = width = verify = flipped = False
     budget = max_tokens; aux_records = []; accepted_answers = {}; early_exit_answer = ""
     if method == "tale_ep":
         est_prompt = (
@@ -263,7 +263,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
                     probe = _probe(engine, cache, mask, pos, active.index(row), DEER_SUFFIX, 16)
                     aux_records.append(probe)
                     spent += probe.num_generated_tokens
-                    if _guard_passes(_mean_max_prob(probe), conf, "deer_lambda", .95):
+                    if _guard_passes(_mean_max_prob(probe), conf, "deer_lambda", .95, calibrated=calibrated):
                         ans = _probe_answer(probe, kind)
                         probe.answer = ans
                         early_exit_answer = ans
@@ -276,7 +276,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
             base = traces[0]
             if any(cue in base.text for cue in ("Wait", "Alternatively", "**Final Answer**")) and hasattr(engine, "probe"):
                 probe = engine.probe(base, DEER_SUFFIX, max_new_tokens=16); aux_records.append(probe)
-                if _guard_passes(_mean_max_prob(probe), conf, "deer_lambda", .95):
+                if _guard_passes(_mean_max_prob(probe), conf, "deer_lambda", .95, calibrated=calibrated):
                     early_exit_answer = _probe_answer(probe, kind)
                     depth = True
         else: traces.extend(online["traces"])
@@ -304,68 +304,129 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
         else: traces.extend(online["traces"])
     elif method == "veri_stop":
         width_k = 8 if ablate_no_width_realloc else 2
-        probe_history = {}; depth_stop_rows = set(); prefix_entropy = [None]; wave_offset = [0]
+        probe_counts = {}; depth_stop_rows = set(); prefix_entropy = [None]; wave_offset = [0]
         def depth_callback(step, active, emitted, conf_hist, ent_hist, margin_hist, cache, mask, pos):
-            if ablate_no_depth_stop: return [], 0
+            if ablate_no_depth_stop or step >= budget: return [], 0
             stopped = []; spent = 0
             for j, row in enumerate(active):
+                if len(emitted[j]) < 64: continue
+                gslot = wave_offset[0] + int(row)
+                if probe_counts.get(gslot, 0) >= 1: continue
                 text = _decode_text(engine, emitted[j])
-                cue = "\n\n" in text or "\\boxed" in text
-                if len(emitted[j]) < 64 or not cue: continue
-                # Compare recent entropy with this trace's first-window entropy as its prefix baseline.
-                hist = ent_hist[j]; prefix_h = prefix_entropy[0] if prefix_entropy[0] is not None else _weighted_mean(hist[:min(32, len(hist))]); recent_h = _weighted_mean(hist[-16:])
+                has_explicit = bool(extract_explicit_answer(text, kind))
+                if not (has_explicit or (len(emitted[j]) >= 192 and "\n\n" in text)):
+                    continue
+                hist = ent_hist[j] if ent_hist and j < len(ent_hist) else []
+                prefix_h = prefix_entropy[0] if prefix_entropy[0] is not None else _weighted_mean(hist[:min(32, len(hist))])
+                recent_h = _weighted_mean(hist[-16:])
                 if not hist or recent_h >= prefix_h: continue
+                probe_counts[gslot] = probe_counts.get(gslot, 0) + 1
                 probe = _probe(engine, cache, mask, pos, j, VERI_SUFFIX, 16)
                 spent += probe.num_generated_tokens
                 aux_records.append(probe); answer = _probe_answer(probe, kind)
-                probe_history.setdefault(row, []).append((answer, probe.geom_prob))
-                histp = probe_history[row]
-                explicit = "\\boxed" in text
-                stable = len(histp) >= 2 and histp[-1][0] and histp[-1][0] == histp[-2][0]
-                if answer and _guard_passes(probe.geom_prob, conf, "tau_depth", .5) and (stable or explicit):
+                if answer and _guard_passes(probe.geom_prob, conf, "tau_depth", .5, calibrated=calibrated):
                     probe.answer = answer; stopped.append(row)
-                    gslot = wave_offset[0] + int(row)
                     depth_stop_rows.add(gslot)
-                    if answer: accepted_answers[gslot] = answer
+                    accepted_answers[gslot] = answer
             return stopped, spent
-        shared = prefill_shared_prefix(engine.model, _prompt_ids(engine, prompt, dataset=dataset), 8) if _can_online(engine) else None
+        prompt_ids_shared = _prompt_ids(engine, prompt, dataset=dataset) if _can_online(engine) else None
+        shared = prefill_shared_prefix(engine.model, prompt_ids_shared, 8) if _can_online(engine) else None
         if shared is not None:
             logits = shared["logits"][0].float(); probs = logits.softmax(-1)
             prefix_entropy[0] = float((-(probs * probs.clamp_min(1e-12).log()).sum()).detach().cpu())
         wave_offset[0] = 0
-        first = (_shared_decode(engine, _prompt_ids(engine, prompt, dataset=dataset), width_k, budget, .7, sid,
-                    not ablate_no_slot_compaction, depth_callback, prefix=shared,
+        first = (_shared_decode(engine, prompt_ids_shared, width_k, budget, .7, sid,
+                    not ablate_no_slot_compaction, depth_callback, chunk_size=64, prefix=shared,
                     prefix_indices=list(range(width_k))) if shared else None)
         if first is None: add(width_k, budget, .7)
         else: traces.extend(first["traces"])
         first_traces = list(traces[:width_k]); first_answers = [accepted_answers.get(i) or _canonical(x, kind) for i, x in enumerate(first_traces)]
         lgcs = [_lowest_group_confidence(x, 64) for x in first_traces]
-        if not ablate_no_width_realloc and len(first_answers) == 2 and first_answers[0] and first_answers[0] == first_answers[1] and _guard_passes(min(lgcs), conf, "tau_width", .5):
+        if not ablate_no_width_realloc and len(first_answers) == 2 and first_answers[0] and first_answers[0] == first_answers[1] and _guard_passes(min(lgcs), conf, "tau_width", .5, calibrated=calibrated):
             width = True
         elif not ablate_no_width_realloc:
-            probe_history.clear()
-            wave_offset[0] = width_k
-            second = (_shared_decode(engine, _prompt_ids(engine, prompt, dataset=dataset), 6, budget, .7, sid + 2,
-                        not ablate_no_slot_compaction, depth_callback, prefix=shared,
-                        prefix_indices=list(range(width_k, 8)), count_prefill=False) if shared else None)
-            if second is None: add(6, budget, .7, offset=2)
+            # Wave 2: expand by +2 (total = 4) from the same shared prompt KV.
+            wave_offset[0] = 2
+            second = (_shared_decode(engine, prompt_ids_shared, 2, budget, .7, sid + 2,
+                        not ablate_no_slot_compaction, depth_callback, chunk_size=64, prefix=shared,
+                        prefix_indices=[2, 3], count_prefill=False) if shared else None)
+            if second is None: add(2, budget, .7, offset=2)
             else: traces.extend(second["traces"])
+            w2_answers = [accepted_answers.get(i) or _canonical(x, kind) for i, x in enumerate(traces[:4])]
+            w2_lgcs = [_lowest_group_confidence(x, 64) for x in traces[:4]]
+            counts = {}
+            for a in w2_answers:
+                if a: counts[a] = counts.get(a, 0) + 1
+            best_w2_ans = max(counts, key=counts.get) if counts else ""
+            best_w2_count = counts.get(best_w2_ans, 0)
+            sup_lgcs = [w2_lgcs[i] for i, a in enumerate(w2_answers) if a == best_w2_ans]
+            if best_w2_ans and best_w2_count >= 3 and _guard_passes(_weighted_mean(sup_lgcs), conf, "tau_width", .5, calibrated=calibrated):
+                width = True
+            else:
+                # Wave 3: expand by +4 (total = 8) on genuinely ambiguous/hard problems.
+                wave_offset[0] = 4
+                third = (_shared_decode(engine, prompt_ids_shared, 4, budget, .7, sid + 4,
+                            not ablate_no_slot_compaction, depth_callback, chunk_size=64, prefix=shared,
+                            prefix_indices=[4, 5, 6, 7], count_prefill=False) if shared else None)
+                if third is None: add(4, budget, .7, offset=4)
+                else: traces.extend(third["traces"])
         depth = bool(depth_stop_rows)
+        # Truncation Rescue: extract answers from traces that hit max_tokens without an explicit answer.
+        if _can_online(engine) and len(traces) <= 8:
+            rescue_idxs = [
+                i for i, tr in enumerate(traces)
+                if (tr.stop_reason == "max_tokens" and not accepted_answers.get(i)
+                    and extract_explicit_answer(tr.text, kind) == "" and tr.token_ids)
+            ]
+            if rescue_idxs:
+                import torch
+                suffix_ids = _encode(engine, VERI_SUFFIX)
+                p_ids = prompt_ids_shared if prompt_ids_shared.ndim == 2 else prompt_ids_shared.unsqueeze(0)
+                for i in rescue_idxs:
+                    tr = traces[i]
+                    tr_tensor = torch.tensor(tr.token_ids, device=p_ids.device, dtype=p_ids.dtype).reshape(1, -1)
+                    exact = torch.cat((p_ids, tr_tensor), dim=1)
+                    rprefix = prefill_prefix_tokens(engine.model, exact, 1)
+                    rp = run_kv_shared_probe(engine.model, rprefix["past_key_values"], rprefix["attention_mask"],
+                                             rprefix["position_ids"], suffix_ids, 16, tokenizer=engine.tokenizer)
+                    rp.prefill_tokens = int(rprefix.get("prefill_tokens", 0)) + (int(suffix_ids.shape[1]) if suffix_ids is not None else 0)
+                    aux_records.append(rp)
+                    rescued = _probe_answer(rp, kind)
+                    if rescued:
+                        rp.answer = rescued
+                        accepted_answers[i] = rescued
         answers = [accepted_answers.get(i) or _canonical(x, kind) for i, x in enumerate(traces)]
         pool = list(dict.fromkeys(a for a in answers if a))
+        score = {}
         if pool:
-            score = {}
             for answer, weight in zip(answers, [_confidence(x) for x in traces]):
                 if answer: score[answer] = score.get(answer, 0.0) + weight
             pool.sort(key=lambda answer: score.get(answer, 0.0), reverse=True)
         pred_choice = None
         if len(pool) >= 2 and not ablate_no_contrastive_verify and _can_online(engine):
-            suffix = f"\nTwo candidate answers were proposed: (A) {pool[0]} and (B) {pool[1]}. Verify carefully and output the correct final answer inside \\boxed{{"
-            ids = _encode(engine, suffix); prompt_ids = _prompt_ids(engine, prompt, dataset=dataset)
-            prefix = prefill_shared_prefix(engine.model, prompt_ids, 1)
-            vr = run_kv_shared_probe(engine.model, prefix["past_key_values"], prefix["attention_mask"], prefix["position_ids"], ids, 16, tokenizer=engine.tokenizer)
-            vr.prefill_tokens = int(prefix.get("prefill_tokens", 0)) + int(ids.shape[1]) if ids is not None else int(prefix.get("prefill_tokens", 0))
-            aux_records.append(vr); pred_choice = _probe_answer(vr, kind); verify = True
+            a1, a2 = pool[0], pool[1]
+            top_weight = score.get(a1, 0.0)
+            second_weight = score.get(a2, 0.0)
+            if top_weight > 0.0 and second_weight >= 0.45 * top_weight:
+                trace_confs = [_confidence(x) for x in traces]
+                cands_a = [(trace_confs[i], traces[i]) for i, a in enumerate(answers) if a == a1]
+                cands_b = [(trace_confs[i], traces[i]) for i, a in enumerate(answers) if a == a2]
+                tail_a = max(cands_a, key=lambda pair: pair[0])[1].text[-400:] if cands_a else ""
+                tail_b = max(cands_b, key=lambda pair: pair[0])[1].text[-400:] if cands_b else ""
+                suffix = (
+                    f"\n\nCandidate A reasoning tail:\n{tail_a}\nCandidate A answer: {a1}\n\n"
+                    f"Candidate B reasoning tail:\n{tail_b}\nCandidate B answer: {a2}\n\n"
+                    f"Compare both derivations carefully, identify any arithmetic or logic error, "
+                    f"and output ONLY the correct final answer inside \\boxed{{"
+                )
+                ids = _encode(engine, suffix); prompt_ids = prompt_ids_shared
+                prefix = prefill_shared_prefix(engine.model, prompt_ids, 1)
+                vr = run_kv_shared_probe(engine.model, prefix["past_key_values"], prefix["attention_mask"],
+                                         prefix["position_ids"], ids, 16, tokenizer=engine.tokenizer)
+                vr.prefill_tokens = int(prefix.get("prefill_tokens", 0)) + (int(ids.shape[1]) if ids is not None else 0)
+                aux_records.append(vr); verified_ans = _probe_answer(vr, kind); verify = True
+                if verified_ans in {a1, a2}:
+                    pred_choice = verified_ans
     elif method == "entropy_fork":
         primary = _trace(engine, prompt, 1, budget, 0.0, sid, not ablate_no_slot_compaction, dataset=dataset)[0]
         traces.append(primary); entropy = primary.per_token_entropy
@@ -448,7 +509,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
     if method == "entropy_fork": metrics["fdiv_step"] = fdiv_step
     if method == "spec_compress": metrics.update({"H_32": h32, "K_adapt": k_adapt, "adaptive_max_tokens": adaptive_max_tokens})
     if method == "veri_stop":
-        width_used = 2 if width else 8
+        width_used = len(traces)
     elif method == "deepconf": width_used = 8
     elif method == "entropy_fork": width_used = 5
     elif method == "spec_compress": width_used = 1 + k_adapt

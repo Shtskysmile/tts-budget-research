@@ -81,7 +81,7 @@ def main(argv=None):
         out=Path(args.output);out.parent.mkdir(parents=True,exist_ok=True)
         sharded=args.num_shards>1
         prompt_sha256=hashlib.sha256(f"{args.dataset}\n{MATH_SYSTEM_PROMPT}".encode("utf-8")).hexdigest()
-        provenance={"schema_version":2,"model":args.model,"dtype":args.dtype,"dataset":args.dataset,"max_tokens":int(args.max_tokens),"seed":int(args.seed),"num_shards":int(args.num_shards),"shard_idx":int(args.shard_idx),"prompt_sha256":prompt_sha256}
+        provenance={"schema_version":3,"model":args.model,"dtype":args.dtype,"dataset":args.dataset,"max_tokens":int(args.max_tokens),"seed":int(args.seed),"num_shards":int(args.num_shards),"shard_idx":int(args.shard_idx),"prompt_sha256":prompt_sha256}
         target_items=[item for idx,item in enumerate(items) if idx%args.num_shards==args.shard_idx] if sharded else list(items)
         progress_path=Path(f"{out}.shard{args.shard_idx}.jsonl") if sharded else None
         cached_rows={}
@@ -178,9 +178,10 @@ def main(argv=None):
                             prefix_h=float((-(probs0*probs0.clamp_min(1e-12).log()).sum()).detach().cpu())
                             hist=list(tr0.per_token_entropy or [])
                             t_trig=None
-                            for step in range(64,len(tr0.token_ids)+1,16):
+                            for step in range(64,len(tr0.token_ids),64):
                                 text_s=_decode_text(engine,tr0.token_ids[:step])
-                                if "\n\n" not in text_s and "\\boxed" not in text_s:
+                                has_explicit=bool(extract_explicit_answer(text_s,kind))
+                                if not (has_explicit or (step>=192 and "\n\n" in text_s)):
                                     continue
                                 h_s=hist[:step]
                                 if not h_s:
