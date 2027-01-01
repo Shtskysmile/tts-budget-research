@@ -269,3 +269,39 @@ class MethodTests(unittest.TestCase):
    r=run_method({'problem':'x','gold_answer':'42'},Online(),'entropy_fork',max_tokens=100)
   self.assertEqual(seen[0][0][0][:2],[10,11]);self.assertEqual(seen[0][0][0][-1],31)
   self.assertEqual(seen[0][1:],(4,.7));self.assertEqual(r.metrics['fdiv_step'],32)
+
+ def test_fail_closed_none_sentinel_disables_all_guards(self):
+  import torch
+  import tts_budget.methods as methods
+  from unittest.mock import patch
+  # Unseen high confidence 0.9 must NOT trigger tau_width early exit when calibrated tau_width is None.
+  class HighConfEngine(MockEngine):
+   def generate_records(self,prompt,max_new_tokens,temperature,num_return_sequences,seed):
+    return [TraceRecord(list(range(4)),'\\boxed{42}',4,per_token_entropy=[.05]*4,per_token_conf=[.9]*4,per_token_margin=[.9]*4,per_token_top1_prob=[.99]*4) for _ in range(num_return_sequences)]
+  r_w=run_method({'problem_id':'p','problem':'x','gold_answer':'42'},HighConfEngine(),'veri_stop',calibration={'tau_width':None,'tau_depth':None},max_tokens=64)
+  self.assertFalse(r_w.width_early_exited);self.assertEqual(r_w.width_used,8);self.assertFalse(r_w.depth_stopped)
+  # Unseen high geom_prob 0.99 must NOT trigger tau_depth stop when tau_depth is None.
+  class Online(MockEngine):
+   model=object()
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+   tokenizer=type('Tok',(),{'decode':lambda self,ids,**kw:'Wait check \\boxed{42}'})()
+  stopped_depth=[]
+  def shared_depth(engine,prompt_ids,n,budget,temp,seed,compact,cb=None,chunk_size=16,**kwargs):
+   if cb:
+    for step in (64,80):
+     st,_=cb(step,list(range(n)),[[1]*step for _ in range(n)],[[.9]*step for _ in range(n)],[[1.]*32+[.1]*(step-32) for _ in range(n)],[[.5]*step for _ in range(n)],None,None,None)
+     stopped_depth.extend(st)
+   return {'traces':[TraceRecord(list(range(80)),'\\boxed{42}',80,per_token_conf=[.9]*80,per_token_top1_prob=[.99]*80) for _ in range(n)]}
+  with patch.object(methods,'_shared_decode',shared_depth),patch.object(methods,'_probe',lambda *a,**k:TraceRecord([1],'42}',1,geom_prob=.99)),patch.object(methods,'prefill_shared_prefix',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((8,1),dtype=torch.long),'position_ids':torch.zeros((8,1),dtype=torch.long),'logits':torch.zeros((8,2))}):
+   r_d=run_method({'problem':'x','gold_answer':'42'},Online(),'veri_stop',max_tokens=128,calibration={'tau_width':None,'tau_depth':None})
+  self.assertEqual(stopped_depth,[]);self.assertFalse(r_d.depth_stopped);self.assertFalse(r_d.width_early_exited)
+  # Unseen high mean_max_prob 0.99 must NOT trigger deer early exit when deer_lambda is None.
+  stopped_deer=[]
+  def run_deer_online(engine,prompt,n,budget,temp,seed,compact,cb,chunk_size=16):
+   st,_=cb(16,[0],[[1]*16],[[.9]*16],[[1.]*16],[[.5]*16],None,None,None)
+   stopped_deer.extend(st)
+   return {'traces':[TraceRecord(list(range(16)),'Wait check',16,stopped_early=bool(st))]}
+  with patch.object(methods,'_run_online',run_deer_online),patch.object(methods,'_probe',lambda *a,**k:TraceRecord([9,10],'42}',2,geom_prob=.99,per_token_top1_prob=[.99,.99])):
+   r_deer=run_method({'problem':'x','gold_answer':'42'},Online(),'deer',max_tokens=128,calibration={'deer_lambda':None})
+  self.assertEqual(stopped_deer,[]);self.assertFalse(r_deer.depth_stopped)

@@ -50,7 +50,7 @@ def check_gate(diagnostics,metrics,n_min=200):
 class TelemetryWriter:
     def __init__(self,out_dir,meta=None,diagnostics=None,resume=False):
         self.out=Path(out_dir);self.out.mkdir(parents=True,exist_ok=True);self.meta=dict(meta or {});self.diagnostics=diagnostics or {};self.rows=[];self.log_lines=[];self.path=self.out/"metrics.jsonl"
-        self.identity={k:self.meta.get(k) for k in ("method","model","dataset","split","seed","dtype","batch_size","ablations","calibration_path")}
+        self.identity={k:self.meta.get(k) for k in ("method","model","dataset","split","seed","dtype","batch_size","max_tokens","prompt_sha256","ablations","calibration_path","calibration_sha256")}
         if resume and self.path.exists():
             lines=self.path.read_text().splitlines();valid=[]
             for line in lines:

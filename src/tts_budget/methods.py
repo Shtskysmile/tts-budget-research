@@ -28,14 +28,21 @@ def _vote(answers, weights=None):
     return max(scores, key=scores.get) if scores else ""
 
 
-def _trace(engine, prompt, k, budget, temp, seed, compact=True):
+def _trace(engine, prompt, k, budget, temp, seed, compact=True, dataset=None):
     if hasattr(engine, "generate_records"):
         try:
             return engine.generate_records(prompt, max_new_tokens=budget, temperature=temp,
-                num_return_sequences=k, seed=seed, enable_slot_compaction=compact)
+                num_return_sequences=k, seed=seed, enable_slot_compaction=compact, dataset=dataset)
         except TypeError:
-            return engine.generate_records(prompt, max_new_tokens=budget, temperature=temp, num_return_sequences=k, seed=seed)
-    texts = engine.generate(prompt, max_new_tokens=budget, temperature=temp, num_return_sequences=k)
+            try:
+                return engine.generate_records(prompt, max_new_tokens=budget, temperature=temp,
+                    num_return_sequences=k, seed=seed, enable_slot_compaction=compact)
+            except TypeError:
+                return engine.generate_records(prompt, max_new_tokens=budget, temperature=temp, num_return_sequences=k, seed=seed)
+    try:
+        texts = engine.generate(prompt, max_new_tokens=budget, temperature=temp, num_return_sequences=k, dataset=dataset)
+    except TypeError:
+        texts = engine.generate(prompt, max_new_tokens=budget, temperature=temp, num_return_sequences=k)
     out = []
     for text in texts:
         ids = engine.tokenizer.encode(text, add_special_tokens=False) if hasattr(engine, "tokenizer") else list(range(len(text.split())))
@@ -115,9 +122,11 @@ def _shared_decode(engine, prompt_ids, n, budget, temp, seed, compact, online_st
     return result
 
 
-def _prompt_ids(engine, prompt):
-    ids = engine.encode(prompt)
-    return ids
+def _prompt_ids(engine, prompt, dataset=None):
+    try:
+        return engine.encode(prompt, dataset=dataset)
+    except TypeError:
+        return engine.encode(prompt)
 
 
 def _probe(engine, cache, mask, pos, batch_row, suffix, max_tokens):
@@ -141,6 +150,15 @@ def _mean_max_prob(record):
     return sum(values) / max(1, len(values))
 
 
+def _guard_passes(score, conf, key, default):
+    if key in conf:
+        threshold = conf[key]
+        if threshold is None:
+            return False
+        return score >= threshold
+    return score >= default
+
+
 def _weighted_mean(values):
     return sum(values) / len(values) if values else 0.0
 
@@ -153,10 +171,20 @@ def _official_deepconf_vote(traces, kind, window=64):
     return _vote([answer for _, answer in valid], [_bottom_window_confidence(trace, window) for trace, _ in valid])
 
 
-def _run_online(engine, prompt, n, budget, temp, seed, compact, callback, chunk_size=16, online_stop_reason="online_prune"):
+def _run_online(engine, prompt, n, budget, temp, seed, compact, callback, chunk_size=16, online_stop_reason="online_prune", dataset=None):
     if not _can_online(engine):
         return None
-    return _shared_decode(engine, _prompt_ids(engine, prompt), n, budget, temp, seed, compact, callback, chunk_size, online_stop_reason=online_stop_reason)
+    return _shared_decode(engine, _prompt_ids(engine, prompt, dataset=dataset), n, budget, temp, seed, compact, callback, chunk_size, online_stop_reason=online_stop_reason)
+
+
+def _call_online(engine, prompt, n, budget, temp, seed, compact, callback, chunk_size=16, online_stop_reason="online_prune", dataset=None):
+    try:
+        return _run_online(engine, prompt, n, budget, temp, seed, compact, callback, chunk_size, online_stop_reason=online_stop_reason, dataset=dataset)
+    except TypeError:
+        try:
+            return _run_online(engine, prompt, n, budget, temp, seed, compact, callback, chunk_size, online_stop_reason=online_stop_reason)
+        except TypeError:
+            return _run_online(engine, prompt, n, budget, temp, seed, compact, callback, chunk_size)
 
 
 def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, calibration=None,
@@ -174,7 +202,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
             "Estimate the minimum number of tokens needed to solve this problem accurately. "
             "Output ONLY a single integer.\n\nProblem:\n" + prompt
         )
-        est_rec = _trace(engine, est_prompt, 1, min(16, max_tokens), 0.0, sid + 999, not ablate_no_slot_compaction)[0]
+        est_rec = _trace(engine, est_prompt, 1, min(16, max_tokens), 0.0, sid + 999, not ablate_no_slot_compaction, dataset=dataset)[0]
         aux_records.append(est_rec)
         nums = re.findall(r"\d+", est_rec.text)
         lo_cap = min(128, max_tokens)
@@ -183,7 +211,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
         prompt += f"\nSolve concisely within approximately {budget} tokens."
 
     def add(k, b=budget, t=.7, p=prompt, offset=0):
-        traces.extend(_trace(engine, p, k, b, t, sid + offset, not ablate_no_slot_compaction))
+        traces.extend(_trace(engine, p, k, b, t, sid + offset, not ablate_no_slot_compaction, dataset=dataset))
 
     if method in {"greedy", "tale_ep"}:
         add(1, budget, 0.0)
@@ -203,10 +231,10 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
         add(8, budget, .7)
     elif method == "deepconf":
         # Meta's k_init warmup, then thresholded online decoding of K_max-k_init traces.
-        shared = prefill_shared_prefix(engine.model, _prompt_ids(engine, prompt), 8) if _can_online(engine) else None
-        warm = (_shared_decode(engine, _prompt_ids(engine, prompt), 2, budget, .7, sid,
+        shared = prefill_shared_prefix(engine.model, _prompt_ids(engine, prompt, dataset=dataset), 8) if _can_online(engine) else None
+        warm = (_shared_decode(engine, _prompt_ids(engine, prompt, dataset=dataset), 2, budget, .7, sid,
                     not ablate_no_slot_compaction, prefix=shared, prefix_indices=[0, 1]) if shared
-                else _run_online(engine, prompt, 2, budget, .7, sid, not ablate_no_slot_compaction, None))
+                else _call_online(engine, prompt, 2, budget, .7, sid, not ablate_no_slot_compaction, None, dataset=dataset))
         if warm is None: add(2, budget, .7)
         else: traces.extend(warm["traces"])
         lgcs = [_lowest_group_confidence(trace, 64) for trace in traces]
@@ -214,10 +242,10 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
         def deep_stop(step, active, emitted, conf_hist, ent_hist, margin_hist, cache, mask, pos):
             stop = [idx for idx, values in zip(active, conf_hist) if len(values) >= 64 and sum(values[-64:]) / 64 < threshold]
             return stop, 0
-        result = (_shared_decode(engine, _prompt_ids(engine, prompt), 6, budget, .7, sid + 2,
+        result = (_shared_decode(engine, _prompt_ids(engine, prompt, dataset=dataset), 6, budget, .7, sid + 2,
                     not ablate_no_slot_compaction, deep_stop, prefix=shared, prefix_indices=list(range(2, 8)),
-                    count_prefill=False, online_stop_reason="gconf_threshold") if shared else _run_online(engine, prompt, 6, budget, .7, sid + 2,
-                    not ablate_no_slot_compaction, deep_stop, online_stop_reason="gconf_threshold"))
+                    count_prefill=False, online_stop_reason="gconf_threshold") if shared else _call_online(engine, prompt, 6, budget, .7, sid + 2,
+                    not ablate_no_slot_compaction, deep_stop, online_stop_reason="gconf_threshold", dataset=dataset))
         if result is None: add(6, budget, .7, offset=2)
         else: traces.extend(result["traces"])
     elif method == "deer":
@@ -235,20 +263,20 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
                     probe = _probe(engine, cache, mask, pos, active.index(row), DEER_SUFFIX, 16)
                     aux_records.append(probe)
                     spent += probe.num_generated_tokens
-                    if _mean_max_prob(probe) >= conf.get("deer_lambda", .95):
+                    if _guard_passes(_mean_max_prob(probe), conf, "deer_lambda", .95):
                         ans = _probe_answer(probe, kind)
                         probe.answer = ans
                         early_exit_answer = ans
                         depth = True
                         stop.append(row)
             return stop, spent
-        online = _run_online(engine, prompt, 1, budget, 0.0, sid, not ablate_no_slot_compaction, deer_stop)
+        online = _call_online(engine, prompt, 1, budget, 0.0, sid, not ablate_no_slot_compaction, deer_stop, dataset=dataset)
         if online is None:
             add(1, budget, 0.0)
             base = traces[0]
             if any(cue in base.text for cue in ("Wait", "Alternatively", "**Final Answer**")) and hasattr(engine, "probe"):
                 probe = engine.probe(base, DEER_SUFFIX, max_new_tokens=16); aux_records.append(probe)
-                if _mean_max_prob(probe) >= conf.get("deer_lambda", .95):
+                if _guard_passes(_mean_max_prob(probe), conf, "deer_lambda", .95):
                     early_exit_answer = _probe_answer(probe, kind)
                     depth = True
         else: traces.extend(online["traces"])
@@ -271,7 +299,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
                 depth = True
                 return [recent[-1][0]], spent
             return [], spent
-        online = _run_online(engine, prompt, 1, budget, 0.0, sid, not ablate_no_slot_compaction, dyn_stop, 64)
+        online = _call_online(engine, prompt, 1, budget, 0.0, sid, not ablate_no_slot_compaction, dyn_stop, 64, dataset=dataset)
         if online is None: add(1, budget, 0.0)
         else: traces.extend(online["traces"])
     elif method == "veri_stop":
@@ -294,30 +322,30 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
                 histp = probe_history[row]
                 explicit = "\\boxed" in text
                 stable = len(histp) >= 2 and histp[-1][0] and histp[-1][0] == histp[-2][0]
-                if answer and probe.geom_prob >= conf.get("tau_depth", .5) and (stable or explicit):
+                if answer and _guard_passes(probe.geom_prob, conf, "tau_depth", .5) and (stable or explicit):
                     probe.answer = answer; stopped.append(row)
                     gslot = wave_offset[0] + int(row)
                     depth_stop_rows.add(gslot)
                     if answer: accepted_answers[gslot] = answer
             return stopped, spent
-        shared = prefill_shared_prefix(engine.model, _prompt_ids(engine, prompt), 8) if _can_online(engine) else None
+        shared = prefill_shared_prefix(engine.model, _prompt_ids(engine, prompt, dataset=dataset), 8) if _can_online(engine) else None
         if shared is not None:
             logits = shared["logits"][0].float(); probs = logits.softmax(-1)
             prefix_entropy[0] = float((-(probs * probs.clamp_min(1e-12).log()).sum()).detach().cpu())
         wave_offset[0] = 0
-        first = (_shared_decode(engine, _prompt_ids(engine, prompt), width_k, budget, .7, sid,
+        first = (_shared_decode(engine, _prompt_ids(engine, prompt, dataset=dataset), width_k, budget, .7, sid,
                     not ablate_no_slot_compaction, depth_callback, prefix=shared,
                     prefix_indices=list(range(width_k))) if shared else None)
         if first is None: add(width_k, budget, .7)
         else: traces.extend(first["traces"])
         first_traces = list(traces[:width_k]); first_answers = [accepted_answers.get(i) or _canonical(x, kind) for i, x in enumerate(first_traces)]
         lgcs = [_lowest_group_confidence(x, 64) for x in first_traces]
-        if not ablate_no_width_realloc and len(first_answers) == 2 and first_answers[0] and first_answers[0] == first_answers[1] and min(lgcs) >= conf.get("tau_width", .5):
+        if not ablate_no_width_realloc and len(first_answers) == 2 and first_answers[0] and first_answers[0] == first_answers[1] and _guard_passes(min(lgcs), conf, "tau_width", .5):
             width = True
         elif not ablate_no_width_realloc:
             probe_history.clear()
             wave_offset[0] = width_k
-            second = (_shared_decode(engine, _prompt_ids(engine, prompt), 6, budget, .7, sid + 2,
+            second = (_shared_decode(engine, _prompt_ids(engine, prompt, dataset=dataset), 6, budget, .7, sid + 2,
                         not ablate_no_slot_compaction, depth_callback, prefix=shared,
                         prefix_indices=list(range(width_k, 8)), count_prefill=False) if shared else None)
             if second is None: add(6, budget, .7, offset=2)
@@ -333,19 +361,19 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
         pred_choice = None
         if len(pool) >= 2 and not ablate_no_contrastive_verify and _can_online(engine):
             suffix = f"\nTwo candidate answers were proposed: (A) {pool[0]} and (B) {pool[1]}. Verify carefully and output the correct final answer inside \\boxed{{"
-            ids = _encode(engine, suffix); prompt_ids = _prompt_ids(engine, prompt)
+            ids = _encode(engine, suffix); prompt_ids = _prompt_ids(engine, prompt, dataset=dataset)
             prefix = prefill_shared_prefix(engine.model, prompt_ids, 1)
             vr = run_kv_shared_probe(engine.model, prefix["past_key_values"], prefix["attention_mask"], prefix["position_ids"], ids, 16, tokenizer=engine.tokenizer)
             vr.prefill_tokens = int(prefix.get("prefill_tokens", 0)) + int(ids.shape[1]) if ids is not None else int(prefix.get("prefill_tokens", 0))
             aux_records.append(vr); pred_choice = _probe_answer(vr, kind); verify = True
     elif method == "entropy_fork":
-        primary = _trace(engine, prompt, 1, budget, 0.0, sid, not ablate_no_slot_compaction)[0]
+        primary = _trace(engine, prompt, 1, budget, 0.0, sid, not ablate_no_slot_compaction, dataset=dataset)[0]
         traces.append(primary); entropy = primary.per_token_entropy
         lo, hi = 32, min(len(entropy), max(33, int(.75 * len(entropy))))
         candidates = range(lo, hi) if hi > lo else range(len(entropy))
         fork = max(candidates, key=lambda i: sum(entropy[max(0, i - 15):i + 1]) / len(entropy[max(0, i - 15):i + 1])) if entropy else 0
         if _can_online(engine) and primary.token_ids:
-            prefix_ids = _prompt_ids(engine, prompt)
+            prefix_ids = _prompt_ids(engine, prompt, dataset=dataset)
             import torch
             suffix_prefix = torch.tensor(primary.token_ids[:fork], device=prefix_ids.device, dtype=prefix_ids.dtype).reshape(1, -1)
             exact = torch.cat((prefix_ids, suffix_prefix), dim=1)
@@ -360,7 +388,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
         else: add(4, max(1, budget - fork), .7, offset=1)
         fdiv_step = fork
     else:  # spec_compress
-        prefix = _trace(engine, prompt, 1, min(32, budget), 0.0, sid, not ablate_no_slot_compaction)[0]
+        prefix = _trace(engine, prompt, 1, min(32, budget), 0.0, sid, not ablate_no_slot_compaction, dataset=dataset)[0]
         aux_records.append(prefix); h32 = _weighted_mean(prefix.per_token_entropy)
         if h32 < conf.get("spec_entropy_low", 1.0): k_adapt = 2
         elif h32 < conf.get("spec_entropy_high", 2.0): k_adapt = 4
@@ -377,7 +405,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
             return stopped, 0
         if _can_online(engine) and prefix.token_ids:
             import torch
-            prompt_ids = _prompt_ids(engine, prompt)
+            prompt_ids = _prompt_ids(engine, prompt, dataset=dataset)
             suffix_prefix = torch.tensor(prefix.token_ids, device=prompt_ids.device, dtype=prompt_ids.dtype).reshape(1, -1)
             result = _shared_decode(engine, torch.cat((prompt_ids, suffix_prefix), dim=1), k_adapt,
                 max(1, adaptive_max_tokens - len(prefix.token_ids)), .7, sid + 1,

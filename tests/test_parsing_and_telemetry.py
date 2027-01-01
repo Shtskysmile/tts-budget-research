@@ -51,9 +51,43 @@ class CalibrationTests(unittest.TestCase):
   items=[{'problem':f'q{i}','gold_answer':'1'} for i in range(250)]
   with tempfile.TemporaryDirectory() as d:
    r=fit_calibration(items,[{'problem':f't{i}','gold_answer':'1'} for i in range(3)],scores={'confidence':[.8]*250,'width_confidence':[4.5]*250,'deepconf':[4.5]*250,'correct':[True]*240+[False]*10,'margin':[3.2]*250},out_path=Path(d)/'c.json')
-   self.assertTrue(0<=r['tau_depth']<=1.01);self.assertEqual(r['n_cal'],250)
+   # All 250 tied at 0.8 with 10 errors -> (10+1)/(250+1)=0.0438 > 0.04 -> fail-closed None.
+   self.assertIsNone(r['tau_depth']);self.assertIsNone(r['tau_width']);self.assertIsNone(r['deer_lambda'])
+   self.assertEqual(r['n_cal'],250)
    self.assertGreater(r['deepconf_s'],1.0);self.assertGreater(r['margin_tau'],1.0)
-   self.assertGreater(_risk_threshold([0.5,0.6],[True,True],0.04),0.6)
+   self.assertIsNone(_risk_threshold([0.5,0.6],[True,True],0.04))
+   # With explicit width_errors having 0 errors, tau_width is feasible while tau_depth stays None.
+   r2=fit_calibration(items,[{'problem':f't{i}','gold_answer':'1'} for i in range(3)],scores={'confidence':[.8]*250,'width_confidence':[4.5]*250,'deepconf':[4.5]*250,'correct':[True]*240+[False]*10,'width_errors':[False]*250,'margin':[3.2]*250},out_path=Path(d)/'c2.json')
+   self.assertIsNone(r2['tau_depth']);self.assertEqual(r2['tau_width'],4.5);self.assertEqual(r2['width_premature_exit_error_rate'],0.0)
+ def test_crc_feasibility_and_fail_closed(self):
+  # Exact CRC: (bad + 1) / (n + 1) <= delta over ALL n examples.
+  scores=[i/250.0 for i in range(250)]
+  # 0 errors: threshold goes all the way down to 0.0.
+  self.assertEqual(_risk_threshold(scores,[False]*250,0.04),0.0)
+  # 5 low-score errors out of 250: (5+1)/(250+1) = 6/251 <= 0.04 -> threshold reaches 0.0.
+  errs_low=[True]*5+[False]*245
+  self.assertEqual(_risk_threshold(scores,errs_low,0.04),0.0)
+  # All 250 examples are errors at 0.8 -> returns None (unconditional fail-closed sentinel).
+  self.assertIsNone(_risk_threshold([0.8]*250,[True]*250,0.04))
+  # 50 errors distributed uniformly (every 5th index): top 9 errors stay within (9+1)/251 <= 0.04,
+  # so exact CRC stops at i=201 (score=201/250=0.804) before i=200 (10th error from top).
+  errs_high=[i%5==0 for i in range(250)]
+  self.assertAlmostEqual(_risk_threshold(scores,errs_high,0.04),201/250.0)
+  # Tie group atomicity: 10 errors tied at 0.8 with 10 non-errors -> (10+1)/251 > 0.04 -> None.
+  tie_scores=[0.8]*20+[0.5]*230
+  tie_errs_fail=[True]*10+[False]*10+[False]*230
+  self.assertIsNone(_risk_threshold(tie_scores,tie_errs_fail,0.04))
+  # Tie group boundary: 9 errors tied at 0.8 + 1 error at 0.7 -> commits 0.8, rejects 0.7.
+  tie_scores_ok=[0.8]*19+[0.7]+[0.5]*230
+  tie_errs_ok=[True]*9+[False]*10+[True]+[False]*230
+  self.assertEqual(_risk_threshold(tie_scores_ok,tie_errs_ok,0.04),0.8)
+  # Exact minimum sample boundary at delta=0.04: n=23 fails closed (None), n=24 succeeds (0.5).
+  self.assertIsNone(_risk_threshold([0.5]*23,[False]*23,0.04))
+  self.assertEqual(_risk_threshold([0.5]*24,[False]*24,0.04),0.5)
+ def test_risk_threshold_rejects_non_finite_scores(self):
+  for bad in (float('nan'),float('inf'),float('-inf')):
+   with self.assertRaises(ValueError):
+    _risk_threshold([0.9,bad,0.5],[False,False,False],0.04)
 class TelemetryTests(unittest.TestCase):
  def test_resume_truncation_and_identity(self):
   with tempfile.TemporaryDirectory() as d:
@@ -61,6 +95,14 @@ class TelemetryTests(unittest.TestCase):
    with (Path(d)/'metrics.jsonl').open('a') as f:f.write('{bad')
    w2=TelemetryWriter(d,{'method':'x','seed':1},resume=True);self.assertEqual(len(w2.rows),1)
    with self.assertRaises(ValueError):TelemetryWriter(d,{'method':'x','seed':2},resume=True)
+ def test_resume_rejects_content_fingerprint_mismatch(self):
+  base={'method':'veri_stop','model':'m','dataset':'math500','split':'poc200','seed':0,'dtype':'float32','batch_size':1,'max_tokens':512,'prompt_sha256':'a'*64,'calibration_path':'cal.json','calibration_sha256':'b'*64}
+  with tempfile.TemporaryDirectory() as d:
+   w=TelemetryWriter(d,base);w.write_problem({'problem_id':'p1'})
+   TelemetryWriter(d,base,resume=True)
+   for field,bad_val in (('calibration_sha256','c'*64),('max_tokens',384),('prompt_sha256','d'*64)):
+    with self.assertRaises(ValueError):
+     TelemetryWriter(d,{**base,field:bad_val},resume=True)
  def test_stats_cohort_and_gate(self):
   self.assertGreaterEqual(mcnemar_p([1,0],[0,0]),0);self.assertEqual(len(paired_bootstrap_ci([1,0],[0,0],100)),2)
   d={'calibration':{'auroc_conf_vs_correct':.8,'sha256_overlap_count':0},'overthinking_dynamics':{'premature_exit_error_rate':0},'delta_vs_baseline':{'acc_delta_pp':-99,'tok_reduction_pct':30}}
@@ -166,3 +208,147 @@ class TelemetryTests(unittest.TestCase):
    self.assertTrue(rep['float32']['padding_compaction_equivalent'])
    self.assertTrue(rep['float32']['padding_ok'])
    self.assertEqual(rep['recommended_dtype'],'float32')
+ def test_sharded_calibration_and_merge_end_to_end(self):
+  from unittest.mock import patch
+  import tts_budget.cli as cli
+  from tts_budget.engine import TraceRecord
+  cal_items=[{'problem_id':f'cal_{i}','problem':f'Compute {i} + 1','gold_answer':str(i+1),'answer':str(i+1)} for i in range(250)]
+  test_items=[{'problem_id':f'test_{i}','problem':f'Compute {1000+i} + 2','gold_answer':str(1002+i),'answer':str(1002+i)} for i in range(10)]
+  class FakeEngine:
+   def generate_records(self,prompt,max_new_tokens=384,temperature=0.,num_return_sequences=1,seed=None,enable_slot_compaction=True):
+    num=int(prompt.split()[1])
+    ans=str(num+1) if num<240 else str(num+99)
+    p1=0.92 if num<240 else 0.45
+    conf=4.2 if num<240 else 1.1
+    mg=2.5 if num<240 else 0.4
+    return [TraceRecord([1,2,3],f'\\boxed{{{ans}}}',3,prefill_tokens=4,per_token_entropy=[.1,.1,.1],per_token_conf=[conf,conf,conf],per_token_margin=[mg,mg,mg],per_token_top1_prob=[p1,p1,p1]) for _ in range(num_return_sequences)]
+  def fake_load(dataset,split,*a,**kw):
+   return cal_items if split=='cal' else test_items
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d)
+   single_out=d/'single_cal.json'
+   merged_out=d/'merged_cal.json'
+   with patch.object(cli,'load_dataset',fake_load),patch.object(cli,'_engine',lambda a:FakeEngine()):
+    rc=cli.main(['calibrate','--dataset','math500','--model','m','--n-cal','250','--max-tokens','384','--output',str(single_out)])
+    self.assertEqual(rc,0)
+    shard_paths=[]
+    for i in range(8):
+     sp=d/f'shard_{i}.json'
+     shard_paths.append(str(sp))
+     rc=cli.main(['calibrate','--dataset','math500','--model','m','--n-cal','250','--max-tokens','384','--num-shards','8','--shard-idx',str(i),'--output',str(sp)])
+     self.assertEqual(rc,0)
+     prog=Path(f'{sp}.shard{i}.jsonl')
+     self.assertTrue(prog.exists())
+     # Re-running the same shard should resume cleanly without touching the engine.
+     with patch.object(cli,'_engine',side_effect=AssertionError('engine should not be constructed on full resume')):
+      rc_res=cli.main(['calibrate','--dataset','math500','--model','m','--n-cal','250','--max-tokens','384','--num-shards','8','--shard-idx',str(i),'--output',str(sp)])
+      self.assertEqual(rc_res,0)
+    rc_m=cli.main(['merge-calibration','--shards',str(d/'shard_*.json'),'--dataset','math500','--model','m','--delta','0.04','--output',str(merged_out)])
+    self.assertEqual(rc_m,0)
+    single_cal=json.loads(single_out.read_text())
+    merged_cal=json.loads(merged_out.read_text())
+    self.assertEqual(merged_cal['n_cal'],250)
+    self.assertEqual(merged_cal['sha256_overlap_count'],0)
+    self.assertEqual(single_cal,merged_cal)
+    # Missing shard rejection (<250 unique problem_ids)
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join(shard_paths[:7]),'--dataset','math500','--model','m','--output',str(d/'bad_missing.json')])
+    # Duplicate shard rejection
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join(shard_paths+[shard_paths[0]]),'--dataset','math500','--model','m','--output',str(d/'bad_dup.json')])
+    # Non-zero overlap rejection
+    bad_shard=d/'shard_bad_overlap.json'
+    data=json.loads(Path(shard_paths[0]).read_text());data['sha256_overlap_count']=1
+    bad_shard.write_text(json.dumps(data))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join([str(bad_shard)]+shard_paths[1:]),'--dataset','math500','--model','m','--output',str(d/'bad_ov.json')])
+    # Shard resume provenance mismatch rejection
+    with self.assertRaises(ValueError):
+     cli.main(['calibrate','--dataset','math500','--model','m','--dtype','float16','--n-cal','250','--max-tokens','384','--num-shards','8','--shard-idx','0','--output',str(shard_paths[0])])
+    with self.assertRaises(ValueError):
+     cli.main(['calibrate','--dataset','math500','--model','m','--n-cal','250','--max-tokens','512','--num-shards','8','--shard-idx','0','--output',str(shard_paths[0])])
+    with self.assertRaises(ValueError):
+     cli.main(['calibrate','--dataset','math500','--model','other-model','--n-cal','250','--max-tokens','384','--num-shards','8','--shard-idx','0','--output',str(shard_paths[0])])
+    with self.assertRaises(ValueError):
+     cli.main(['calibrate','--dataset','math500','--model','m','--seed','1','--n-cal','250','--max-tokens','384','--num-shards','8','--shard-idx','0','--output',str(shard_paths[0])])
+    # Merge topology mismatch (inconsistent num_shards)
+    bad_ns=d/'shard_bad_ns.json'
+    data=json.loads(Path(shard_paths[0]).read_text());data['num_shards']=4
+    bad_ns.write_text(json.dumps(data))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join([str(bad_ns)]+shard_paths[1:]),'--dataset','math500','--model','m','--output',str(d/'bad_ns.json')])
+    # Merge provenance mismatch (inconsistent dtype / max_tokens)
+    bad_dt=d/'shard_bad_dt.json'
+    data=json.loads(Path(shard_paths[0]).read_text());data['dtype']='float16'
+    bad_dt.write_text(json.dumps(data))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join([str(bad_dt)]+shard_paths[1:]),'--dataset','math500','--model','m','--output',str(d/'bad_dt.json')])
+    bad_mt=d/'shard_bad_mt.json'
+    data=json.loads(Path(shard_paths[0]).read_text());data['max_tokens']=256
+    bad_mt.write_text(json.dumps(data))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join([str(bad_mt)]+shard_paths[1:]),'--dataset','math500','--model','m','--output',str(d/'bad_mt.json')])
+    # Merge non-finite score rejection (NaN / Inf)
+    for bad_val in (float('nan'),float('inf')):
+     bad_nf=d/'shard_bad_nf.json'
+     data=json.loads(Path(shard_paths[0]).read_text());data['confidence'][0]=bad_val
+     bad_nf.write_text(json.dumps(data))
+     with self.assertRaises(ValueError):
+      cli.main(['merge-calibration','--shards',','.join([str(bad_nf)]+shard_paths[1:]),'--dataset','math500','--model','m','--output',str(d/'bad_nf.json')])
+    # Merge seed mismatch (across shards and vs expected --seed)
+    bad_seed=d/'shard_bad_seed.json'
+    data=json.loads(Path(shard_paths[0]).read_text());data['seed']=99
+    bad_seed.write_text(json.dumps(data))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join([str(bad_seed)]+shard_paths[1:]),'--dataset','math500','--model','m','--seed','0','--output',str(d/'bad_seed.json')])
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join(shard_paths),'--dataset','math500','--model','m','--seed','1','--output',str(d/'bad_seed_exp.json')])
+    # Merge per-shard problem_ids modulo assignment mismatch
+    bad_order=d/'shard_bad_order.json'
+    data=json.loads(Path(shard_paths[0]).read_text());data['problem_ids']=list(reversed(data['problem_ids']))
+    bad_order.write_text(json.dumps(data))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join([str(bad_order)]+shard_paths[1:]),'--dataset','math500','--model','m','--output',str(d/'bad_order.json')])
+    # Merge prompt_sha256 mismatch across shards
+    bad_psha=d/'shard_bad_psha.json'
+    data=json.loads(Path(shard_paths[0]).read_text());data['prompt_sha256']='0'*64
+    bad_psha.write_text(json.dumps(data))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-calibration','--shards',','.join([str(bad_psha)]+shard_paths[1:]),'--dataset','math500','--model','m','--output',str(d/'bad_psha.json')])
+    # Resume prompt_sha256 mismatch rejection
+    prog0=Path(f'{shard_paths[0]}.shard0.jsonl')
+    rows0=[json.loads(l) for l in prog0.read_text().splitlines() if l.strip()]
+    rows0[0]['prompt_sha256']='f'*64
+    bad_prog=d/'shard_bad_prog.json'
+    Path(f'{bad_prog}.shard0.jsonl').write_text('\n'.join(json.dumps(r) for r in rows0)+'\n')
+    with self.assertRaises(ValueError):
+     cli.main(['calibrate','--dataset','math500','--model','m','--n-cal','250','--max-tokens','384','--num-shards','8','--shard-idx','0','--output',str(bad_prog)])
+ def test_engine_format_prompt_math_vs_arc_c(self):
+  from tts_budget.engine import InferenceEngine,MATH_SYSTEM_PROMPT
+  class FakeChatTok:
+   chat_template='dummy'
+   def apply_chat_template(self,messages,tokenize=False,add_generation_prompt=True):
+    return json.dumps(messages)
+  eng=InferenceEngine.__new__(InferenceEngine)
+  eng.tokenizer=FakeChatTok()
+  math_msgs=json.loads(eng.format_prompt('What is 2+2?'))
+  self.assertEqual(math_msgs[0],{'role':'system','content':MATH_SYSTEM_PROMPT})
+  self.assertEqual(math_msgs[1],{'role':'user','content':'What is 2+2?'})
+  # Explicit math dataset MUST keep MATH_SYSTEM_PROMPT even when prompt has (A)/(B).
+  math_ab_msgs=json.loads(eng.format_prompt('Compare sets (A) and (B).',dataset='math500'))
+  self.assertEqual(math_ab_msgs[0],{'role':'system','content':MATH_SYSTEM_PROMPT})
+  # Explicit arc_c skips MATH_SYSTEM_PROMPT.
+  arc_explicit=json.loads(eng.format_prompt('Which gas?',dataset='arc_c'))
+  self.assertEqual(len(arc_explicit),1)
+  self.assertEqual(arc_explicit[0]['role'],'user')
+  # Explicit is_mc flags override heuristic.
+  mc_false=json.loads(eng.format_prompt('Option (A) vs (B)',is_mc=False))
+  self.assertEqual(mc_false[0],{'role':'system','content':MATH_SYSTEM_PROMPT})
+  mc_true=json.loads(eng.format_prompt('Plain question',is_mc=True))
+  self.assertEqual(len(mc_true),1)
+  # Backward compatibility when dataset/is_mc omitted.
+  arc_msgs=json.loads(eng.format_prompt('Which gas?\n(A) O2\n(B) N2\n(C) He\n(D) Ar'))
+  self.assertEqual(len(arc_msgs),1)
+  self.assertEqual(arc_msgs[0]['role'],'user')
+  custom_msgs=json.loads(eng.format_prompt('Hello',system_prompt='Custom'))
+  self.assertEqual(custom_msgs[0],{'role':'system','content':'Custom'})

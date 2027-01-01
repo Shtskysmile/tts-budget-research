@@ -1,12 +1,12 @@
 """Command line entry points for local and Huanxin benchmark workflows."""
 from __future__ import annotations
-import argparse,json,os,sys,time,gc
+import argparse,glob,hashlib,json,math,os,sys,time,gc
 from pathlib import Path
 from .datasets import load_dataset,assert_zero_overlap
-from .engine import InferenceEngine
-from .methods import METHODS,run_method
-from .parsing import answers_equivalent,extract_answer,extract_explicit_answer,classify_error
-from .calibration import fit_calibration
+from .engine import InferenceEngine,MATH_SYSTEM_PROMPT,prefill_prefix_tokens,prefill_shared_prefix,run_kv_shared_probe
+from .methods import DEER_SUFFIX,METHODS,VERI_SUFFIX,_decode_text,_mean_max_prob,_weighted_mean,run_method,_can_online,_encode,_prompt_ids,_shared_decode
+from .parsing import answers_equivalent,extract_answer,extract_boxed_continuation,extract_explicit_answer,classify_error
+from .calibration import fit_calibration,merge_calibration_shards
 from .telemetry import TelemetryWriter,check_gate,mcnemar_p,paired_bootstrap_ci,reset_peak_hbm,peak_hbm_gb
 
 def _json(path):return json.loads(Path(path).read_text()) if path and Path(path).exists() else {}
@@ -16,7 +16,8 @@ def _add_model(p):
 def build_parser():
     p=argparse.ArgumentParser(prog="tts-budget");sub=p.add_subparsers(dest="command",required=True)
     h=sub.add_parser("health-check");_add_model(h);h.add_argument("--gsm8k-dir");h.add_argument("--data-dir");h.add_argument("--output","--output-dir",dest="output",default="outputs/health_check");h.add_argument("--limit",type=int,default=50);h.add_argument("--dtypes",default="float16,bfloat16,float32")
-    c=sub.add_parser("calibrate");_add_model(c);c.add_argument("--dataset",default="math500",choices=["gsm8k","math500","arc_c"]);c.add_argument("--data-dir");c.add_argument("--gsm8k-dir");c.add_argument("--n-cal",type=int,default=250);c.add_argument("--seed",type=int,default=0);c.add_argument("--output",default="outputs/calibration.json")
+    c=sub.add_parser("calibrate");_add_model(c);c.add_argument("--dataset",default="math500",choices=["gsm8k","math500","arc_c"]);c.add_argument("--data-dir");c.add_argument("--gsm8k-dir");c.add_argument("--n-cal",type=int,default=250);c.add_argument("--seed",type=int,default=0);c.add_argument("--max-tokens",type=int,default=384);c.add_argument("--shard-idx",type=int,default=0);c.add_argument("--num-shards",type=int,default=1);c.add_argument("--output",default="outputs/calibration.json")
+    mc=sub.add_parser("merge-calibration");mc.add_argument("--shards",required=True);mc.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);mc.add_argument("--model",required=True);mc.add_argument("--delta",type=float,default=0.04);mc.add_argument("--seed",type=int,default=0);mc.add_argument("--data-dir");mc.add_argument("--gsm8k-dir");mc.add_argument("--output",required=True)
     e=sub.add_parser("eval");_add_model(e);e.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);e.add_argument("--split",default="test");e.add_argument("--data-dir");e.add_argument("--gsm8k-dir");e.add_argument("--method",default="greedy",choices=sorted(METHODS));e.add_argument("--output",default="outputs/run");e.add_argument("--calibration");e.add_argument("--limit",type=int);e.add_argument("--seed",type=int,default=0);e.add_argument("--max-tokens",type=int,default=1024);e.add_argument("--resume",action="store_true");e.add_argument("--batch-size",type=int,default=1);e.add_argument("--ablate-no-depth-stop",action="store_true");e.add_argument("--ablate-no-width-realloc",action="store_true");e.add_argument("--ablate-no-contrastive-verify",action="store_true");e.add_argument("--ablate-no-slot-compaction",action="store_true")
     g=sub.add_parser("gate-check");g.add_argument("--run-dir",required=True);g.add_argument("--n-min",type=int,default=200)
     q=sub.add_parser("compare");q.add_argument("--run-dir",required=True);q.add_argument("--baseline-dir",required=True);q.add_argument("--output")
@@ -58,34 +59,175 @@ def main(argv=None):
             od=dict(diag.get("overthinking_dynamics") or {});od["premature_exit_error_rate"]=pe_rate;diag["overthinking_dynamics"]=od
             dp.write_text(json.dumps(diag,indent=2)+"\n")
         print(json.dumps(res,indent=2));return 0
+    if args.command=="merge-calibration":
+        shard_paths=[]
+        for part in str(args.shards).split(","):
+            spec=part.strip()
+            if not spec:continue
+            matches=sorted(glob.glob(spec)) if any(ch in spec for ch in "*?[") else [spec]
+            shard_paths.extend(matches)
+        if not shard_paths:raise ValueError(f"no calibration shard files matched: {args.shards}")
+        cal_items=load_dataset(args.dataset,"cal",data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir,n_cal=250,seed=args.seed)
+        test_items=load_dataset(args.dataset,"test",data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir)
+        out=Path(args.output);out.parent.mkdir(parents=True,exist_ok=True)
+        res=merge_calibration_shards(shard_paths,cal_items,test_items,model=args.model,dataset=args.dataset,delta=args.delta,seed=args.seed,out_path=out,expected_n_cal=250)
+        print(json.dumps(res,indent=2));return 0
     if args.command=="calibrate":
+        if args.num_shards<1:raise ValueError("--num-shards must be >= 1")
+        if not (0<=args.shard_idx<args.num_shards):raise ValueError("--shard-idx must satisfy 0 <= shard_idx < num_shards")
         items=load_dataset(args.dataset,"cal",data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir,n_cal=args.n_cal,seed=args.seed)
         test=load_dataset(args.dataset,"test",data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir)
-        assert_zero_overlap(items,test)
-        engine=_engine(args); top1_probs=[]; lgcs=[]; margins=[]; correct=[]
+        overlap=assert_zero_overlap(items,test)
+        out=Path(args.output);out.parent.mkdir(parents=True,exist_ok=True)
+        sharded=args.num_shards>1
+        prompt_sha256=hashlib.sha256(f"{args.dataset}\n{MATH_SYSTEM_PROMPT}".encode("utf-8")).hexdigest()
+        provenance={"schema_version":2,"model":args.model,"dtype":args.dtype,"dataset":args.dataset,"max_tokens":int(args.max_tokens),"seed":int(args.seed),"num_shards":int(args.num_shards),"shard_idx":int(args.shard_idx),"prompt_sha256":prompt_sha256}
+        target_items=[item for idx,item in enumerate(items) if idx%args.num_shards==args.shard_idx] if sharded else list(items)
+        progress_path=Path(f"{out}.shard{args.shard_idx}.jsonl") if sharded else None
+        cached_rows={}
+        if progress_path is not None and progress_path.exists():
+            for line_no,line in enumerate(progress_path.read_text().splitlines(),1):
+                if not line.strip():continue
+                try:
+                    row=json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                for k,expected in provenance.items():
+                    if k not in row or row[k]!=expected:
+                        raise ValueError(f"calibration shard resume provenance mismatch in {progress_path} line {line_no} for '{k}': expected {expected!r}, got {row.get(k)!r}")
+                pid=str(row.get("problem_id") or "").strip()
+                if pid:cached_rows[pid]=row
+        engine=None
+        if any(str(it.get("problem_id") or f"cal_{i}") not in cached_rows for i,it in enumerate(target_items)):
+            engine=_engine(args)
+        def _lgc(rec):
+            confs=rec.per_token_conf
+            if not confs:return 0.0
+            w=min(64,len(confs))
+            return min(sum(confs[j:j+w])/w for j in range(max(1,len(confs)-w+1)))
+        top1_probs=[]; geom_probs=[]; depth_errors=[]; deer_scores=[]; deer_errors=[]; lgcs=[]; width_lgcs=[]; width_errors=[]; margins=[]; correct=[]; problem_ids=[]
         kind="arc_c" if args.dataset=="arc_c" else "math"
-        for item in items:
-            if hasattr(engine,"generate_records"):
-                rec=engine.generate_records(item["problem"],max_new_tokens=512,temperature=0.0,num_return_sequences=1)[0]
-                generated=rec.text
-                p1=sum(rec.per_token_top1_prob)/max(1,len(rec.per_token_top1_prob)) if rec.per_token_top1_prob else 0.0
-                confs=rec.per_token_conf
-                if confs:
-                    w=min(64,len(confs))
-                    lgc=min(sum(confs[i:i+w])/w for i in range(max(1,len(confs)-w+1)))
+        progress_fh=progress_path.open("a") if progress_path is not None else None
+        try:
+            for i,item in enumerate(target_items):
+                pid=str(item.get("problem_id") or f"cal_{i}")
+                if pid in cached_rows:
+                    row=cached_rows[pid]
+                    p1=float(row["confidence"]);gp1=float(row["depth_confidence"]);derr=bool(row["depth_errors"]);ds=float(row["deer"]);deerr=bool(row["deer_errors"]);lgc=float(row["deepconf"]);wlgc=float(row["width_confidence"]);werr=bool(row["width_errors"]);mg=float(row["margin"]);ok=bool(row["correct"])
                 else:
-                    lgc=0.0
-                mg=sum(rec.per_token_margin)/max(1,len(rec.per_token_margin)) if rec.per_token_margin else 0.0
-            else:
-                measured=engine.score_prompt(item["problem"])
-                p1=float(measured.get("top1_prob",0.0))
-                lgc=float(measured.get("confidence",0.0))
-                mg=float(measured.get("margin",0.0))
-                generated=engine.generate(item["problem"],max_new_tokens=512,temperature=0.0)[0]
-            top1_probs.append(float(p1)); lgcs.append(float(lgc)); margins.append(float(mg))
-            correct.append(answers_equivalent(generated,str(item.get("gold_answer",item.get("answer",""))),kind))
-        scores={"confidence":top1_probs,"depth_confidence":top1_probs,"deer":top1_probs,"width_confidence":lgcs,"deepconf":lgcs,"margin":margins,"correct":correct}
-        out=Path(args.output);out.parent.mkdir(parents=True,exist_ok=True);res=fit_calibration(items,test,scores=scores,out_path=out,model=args.model,dataset=args.dataset);print(json.dumps(res,indent=2));return 0
+                    gold=str(item.get("gold_answer",item.get("answer","")))
+                    cal_sid=int(hashlib.sha256(f"{args.seed}:{pid}".encode()).hexdigest()[:8],16)
+                    rec=None
+                    probe_traces=[]
+                    if hasattr(engine,"generate_records"):
+                        try:
+                            rec=engine.generate_records(item["problem"],max_new_tokens=args.max_tokens,temperature=0.0,num_return_sequences=1,dataset=args.dataset)[0]
+                        except TypeError:
+                            rec=engine.generate_records(item["problem"],max_new_tokens=args.max_tokens,temperature=0.0,num_return_sequences=1)[0]
+                        generated=rec.text
+                        probs=rec.per_token_top1_prob
+                        p1=sum(probs)/max(1,len(probs)) if probs else 0.0
+                        gp1=math.exp(sum(math.log(max(1e-12,p)) for p in probs)/len(probs)) if probs else 0.0
+                        lgc=_lgc(rec)
+                        mg=sum(rec.per_token_margin)/max(1,len(rec.per_token_margin)) if rec.per_token_margin else 0.0
+                        # Real 2-probe agreement decision (k0=2 shared-KV probes at T=0.7) for tau_width calibration.
+                        if _can_online(engine):
+                            probe_res=_shared_decode(engine,_prompt_ids(engine,item["problem"],dataset=args.dataset),2,args.max_tokens,0.7,cal_sid,True)
+                            probe_traces=list(probe_res["traces"])
+                        else:
+                            try:
+                                probe_traces=list(engine.generate_records(item["problem"],max_new_tokens=args.max_tokens,temperature=0.7,num_return_sequences=2,seed=cal_sid,dataset=args.dataset))
+                            except TypeError:
+                                try:
+                                    probe_traces=list(engine.generate_records(item["problem"],max_new_tokens=args.max_tokens,temperature=0.7,num_return_sequences=2,seed=cal_sid))
+                                except TypeError:
+                                    probe_traces=list(engine.generate_records(item["problem"],max_new_tokens=args.max_tokens,temperature=0.7,num_return_sequences=2))
+                        probe_answers=[extract_answer(t.text,kind) for t in probe_traces]
+                        agreed=bool(len(probe_answers)==2 and probe_answers[0] and probe_answers[0]==probe_answers[1])
+                        probe_correct=agreed and bool(answers_equivalent(probe_answers[0],gold,kind))
+                        werr=bool(agreed and not probe_correct)
+                        wlgc=min((_lgc(t) for t in probe_traces),default=0.0)
+                    else:
+                        try:
+                            measured=engine.score_prompt(item["problem"],dataset=args.dataset)
+                        except TypeError:
+                            measured=engine.score_prompt(item["problem"])
+                        p1=float(measured.get("top1_prob",0.0))
+                        gp1=p1
+                        lgc=float(measured.get("confidence",0.0))
+                        mg=float(measured.get("margin",0.0))
+                        try:
+                            generated=engine.generate(item["problem"],max_new_tokens=args.max_tokens,temperature=0.0,dataset=args.dataset)[0]
+                        except TypeError:
+                            generated=engine.generate(item["problem"],max_new_tokens=args.max_tokens,temperature=0.0)[0]
+                        wlgc=lgc;werr=not bool(answers_equivalent(generated,gold,kind))
+                    ok=bool(answers_equivalent(generated,gold,kind))
+                    derr=not ok
+                    ds=p1
+                    deerr=not ok
+                    # Exact 16-token VERI_SUFFIX and DEER_SUFFIX probes at runtime-matched trigger steps.
+                    if _can_online(engine):
+                        import torch
+                        prompt_ids=_prompt_ids(engine,item["problem"],dataset=args.dataset)
+                        prompt_ids=prompt_ids if prompt_ids.ndim==2 else prompt_ids.unsqueeze(0)
+                        gp1=0.0;derr=False
+                        if probe_traces and probe_traces[0].token_ids:
+                            tr0=probe_traces[0]
+                            shared_p=prefill_shared_prefix(engine.model,prompt_ids,1)
+                            logits0=shared_p["logits"][0].float();probs0=logits0.softmax(-1)
+                            prefix_h=float((-(probs0*probs0.clamp_min(1e-12).log()).sum()).detach().cpu())
+                            hist=list(tr0.per_token_entropy or [])
+                            t_trig=None
+                            for step in range(64,len(tr0.token_ids)+1,16):
+                                text_s=_decode_text(engine,tr0.token_ids[:step])
+                                if "\n\n" not in text_s and "\\boxed" not in text_s:
+                                    continue
+                                h_s=hist[:step]
+                                if not h_s:
+                                    continue
+                                recent_h=_weighted_mean(h_s[-16:])
+                                if recent_h<prefix_h:
+                                    t_trig=step
+                                    break
+                            if t_trig is not None:
+                                trig_ids=torch.tensor(tr0.token_ids[:t_trig],device=prompt_ids.device,dtype=prompt_ids.dtype).reshape(1,-1)
+                                prefix_ids=torch.cat((prompt_ids,trig_ids),dim=1)
+                                dp=prefill_prefix_tokens(engine.model,prefix_ids,1)
+                                probe_ids=_encode(engine,VERI_SUFFIX)
+                                if probe_ids is not None:
+                                    dprobe=run_kv_shared_probe(engine.model,dp["past_key_values"],dp["attention_mask"],dp["position_ids"],probe_ids,16,tokenizer=engine.tokenizer)
+                                    gp1=float(dprobe.geom_prob)
+                                    probe_ans=extract_boxed_continuation(dprobe.text,kind)
+                                    derr=bool(probe_ans) and not bool(answers_equivalent(probe_ans,gold,kind))
+                        ds=0.0;deerr=False
+                        if rec is not None and rec.token_ids:
+                            t_deer=None
+                            for step in range(16,len(rec.token_ids)+1,16):
+                                text_d=_decode_text(engine,rec.token_ids[:step])
+                                if any(c in text_d for c in ("Wait", "Alternatively", "**Final Answer**")) or (step >= 96 and "\n\n" in text_d):
+                                    t_deer=step
+                                    break
+                            if t_deer is not None:
+                                deer_trig_ids=torch.tensor(rec.token_ids[:t_deer],device=prompt_ids.device,dtype=prompt_ids.dtype).reshape(1,-1)
+                                deer_prefix_ids=torch.cat((prompt_ids,deer_trig_ids),dim=1)
+                                deer_dp=prefill_prefix_tokens(engine.model,deer_prefix_ids,1)
+                                deer_ids=_encode(engine,DEER_SUFFIX)
+                                if deer_ids is not None:
+                                    deer_probe=run_kv_shared_probe(engine.model,deer_dp["past_key_values"],deer_dp["attention_mask"],deer_dp["position_ids"],deer_ids,16,tokenizer=engine.tokenizer)
+                                    ds=float(_mean_max_prob(deer_probe))
+                                    deer_ans=extract_boxed_continuation(deer_probe.text,kind)
+                                    deerr=bool(deer_ans) and not bool(answers_equivalent(deer_ans,gold,kind))
+                    if progress_fh is not None:
+                        rec_out={**provenance,"problem_id":pid,"confidence":float(p1),"depth_confidence":float(gp1),"depth_errors":derr,"width_confidence":float(wlgc),"deepconf":float(lgc),"deer":float(ds),"deer_errors":deerr,"margin":float(mg),"correct":ok,"width_errors":werr}
+                        progress_fh.write(json.dumps(rec_out)+"\n");progress_fh.flush()
+                problem_ids.append(pid);top1_probs.append(float(p1)); geom_probs.append(float(gp1)); depth_errors.append(bool(derr)); deer_scores.append(float(ds)); deer_errors.append(bool(deerr)); lgcs.append(float(lgc)); width_lgcs.append(float(wlgc)); width_errors.append(bool(werr)); margins.append(float(mg)); correct.append(bool(ok))
+        finally:
+            if progress_fh is not None:progress_fh.close()
+        scores={"confidence":top1_probs,"depth_confidence":geom_probs,"depth_errors":depth_errors,"deer":deer_scores,"deer_errors":deer_errors,"width_confidence":width_lgcs,"deepconf":lgcs,"margin":margins,"correct":correct,"width_errors":width_errors}
+        if sharded:
+            shard_payload={**scores,"problem_ids":problem_ids,**provenance,"n_cal":len(items),"sha256_overlap_count":overlap}
+            out.write_text(json.dumps(shard_payload,indent=2)+"\n");print(json.dumps({"shard_idx":args.shard_idx,"num_shards":args.num_shards,"n_items":len(problem_ids),"n_cal":len(items),"sha256_overlap_count":overlap,"output":str(out)},indent=2));return 0
+        res=fit_calibration(items,test,scores=scores,out_path=out,model=args.model,dataset=args.dataset);print(json.dumps(res,indent=2));return 0
     if args.command=="health-check":
         rows=load_dataset("gsm8k","test",data_dir=args.data_dir,gsm8k_dir=args.gsm8k_dir,limit=args.limit); report={}
         predictions={}; tested_dtypes=[]
@@ -161,7 +303,9 @@ def main(argv=None):
     if args.method in calibrated:
         if not args.calibration or not cal:raise ValueError(f"{args.method} requires --calibration")
         if cal.get("model")!=args.model or cal.get("dataset")!=args.dataset:raise ValueError("calibration model/dataset mismatch")
-    out=Path(args.output);writer=TelemetryWriter(out,meta={"method":args.method,"model":args.model,"dtype":args.dtype,"dataset":args.dataset,"split":args.split,"seed":args.seed,"batch_size":args.batch_size,"n_total":len(rows),"calibration_path":str(args.calibration or ""),"ablations":{"depth":args.ablate_no_depth_stop,"width":args.ablate_no_width_realloc,"contrastive":args.ablate_no_contrastive_verify,"slot_compaction":args.ablate_no_slot_compaction},"git_commit":os.popen("git rev-parse HEAD 2>/dev/null").read().strip(),"hyperparams":{"max_tokens":args.max_tokens}},diagnostics={"calibration":cal},resume=args.resume)
+    prompt_sha256=hashlib.sha256(f"{args.dataset}\n{MATH_SYSTEM_PROMPT}".encode("utf-8")).hexdigest()
+    cal_sha256=hashlib.sha256(Path(args.calibration).read_bytes()).hexdigest() if args.calibration and Path(args.calibration).exists() else None
+    out=Path(args.output);writer=TelemetryWriter(out,meta={"method":args.method,"model":args.model,"dtype":args.dtype,"dataset":args.dataset,"split":args.split,"seed":args.seed,"batch_size":args.batch_size,"max_tokens":int(args.max_tokens),"prompt_sha256":prompt_sha256,"n_total":len(rows),"calibration_path":str(args.calibration or ""),"calibration_sha256":cal_sha256,"ablations":{"depth":args.ablate_no_depth_stop,"width":args.ablate_no_width_realloc,"contrastive":args.ablate_no_contrastive_verify,"slot_compaction":args.ablate_no_slot_compaction},"git_commit":os.popen("git rev-parse HEAD 2>/dev/null").read().strip(),"hyperparams":{"max_tokens":args.max_tokens}},diagnostics={"calibration":cal},resume=args.resume)
     done={x.get("problem_id") for x in writer.rows};engine=_engine(args)
     writer.meta["n_params"]=sum(p.numel() for p in engine.model.parameters())
     for item in rows:

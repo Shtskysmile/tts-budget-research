@@ -21,14 +21,13 @@ Define two binary premature-stopping error events on a query $x$:
 - **Depth Premature-Exit Error** $E_d(\lambda_d; x) = \mathbb{I}\!\left[\sigma < T \;\land\; \hat{y}(\tau_{1:\sigma}) \neq \hat{y}(\tau_{1:T}) \;\land\; \hat{y}(\tau_{1:T}) = y^*(x)\right]$;
 - **Width Premature-Exit Error** $E_w(\lambda_w; x) = \mathbb{I}\!\left[\kappa = k_0 \;\land\; \hat{y}_{k_0} \neq \hat{y}_{K_{\max}} \;\land\; \hat{y}_{K_{\max}} = y^*(x)\right]$.
 
-Suppose we calibrate $\hat{\lambda}_d$ and $\hat{\lambda}_w$ via split-conformal risk control on $\mathcal{D}_{\text{cal}}$ at target levels $\delta_d, \delta_w \in (0, 1)$:
-$$\hat{\lambda}_d = \inf \left\{ \lambda : \frac{1}{n_{\text{cal}}} \sum_{i=1}^{n_{\text{cal}}} E_d(\lambda; x_i) \le \delta_d - \varepsilon_d \right\}, \quad \hat{\lambda}_w = \inf \left\{ \lambda : \frac{1}{n_{\text{cal}}} \sum_{i=1}^{n_{\text{cal}}} E_w(\lambda; x_i) \le \delta_w - \varepsilon_w \right\},$$
-where $\varepsilon_d = \varepsilon_w = \sqrt{\frac{\ln(2/\alpha)}{2 n_{\text{cal}}}}$.
+Suppose we calibrate $\hat{\lambda}_d$ and $\hat{\lambda}_w$ via split **Conformal Risk Control** (Angelopoulos et al., ICLR 2024) on $\mathcal{D}_{\text{cal}}$ at target levels $\delta_d, \delta_w \in (0, 1)$:
+$$\hat{\lambda}_d = \inf \left\{ \lambda : \frac{1 + \sum_{i=1}^{n_{\text{cal}}} E_d(\lambda; x_i)}{n_{\text{cal}} + 1} \le \delta_d \right\}, \quad \hat{\lambda}_w = \inf \left\{ \lambda : \frac{1 + \sum_{i=1}^{n_{\text{cal}}} E_w(\lambda; x_i)}{n_{\text{cal}} + 1} \le \delta_w \right\}.$$
 
-**Theorem 1 (Dual-Axis Stopping Risk Control).** *With probability at least $1 - \alpha$ over the draw of $\mathcal{D}_{\text{cal}}$, the total premature-stopping accuracy loss of `VERI-STOP` relative to full unpruned $\text{SC}@K_{\max}$ on a fresh test query $x \sim \mathcal{P}$ satisfies:*
-$$\mathbb{P}_{x \sim \mathcal{P}}\!\left(E_d(\hat{\lambda}_d; x) \lor E_w(\hat{\lambda}_w; x)\right) \;\le\; \delta_d + \delta_w.$$
+**Theorem 1 (Dual-Axis Conformal Risk Control).** *Because $E_d(\lambda; x), E_w(\lambda; x) \in \{0, 1\}$ are monotone non-increasing in $\lambda$ and $(x, y^*) \cup \mathcal{D}_{\text{cal}}$ are exchangeable, the expected premature-stopping accuracy loss of `VERI-STOP` relative to full unpruned $\text{SC}@K_{\max}$ satisfies:*
+$$\mathbb{E}\!\left[\mathbb{I}\!\left(E_d(\hat{\lambda}_d; x) \lor E_w(\hat{\lambda}_w; x)\right)\right] \;\le\; \delta_d + \delta_w.$$
 
-*Proof Sketch.* Because $E_d(\lambda; x)$ and $E_w(\lambda; x)$ are bounded in $\{0, 1\}$ and monotone non-increasing in $\lambda$, Hoeffding's inequality applied to the empirical risk on $\mathcal{D}_{\text{cal}}$ yields $\mathbb{P}(R_d(\hat{\lambda}_d) > \delta_d) \le \alpha/2$ and $\mathbb{P}(R_w(\hat{\lambda}_w) > \delta_w) \le \alpha/2$. Applying the union bound over the two axes yields $\mathbb{P}(E_d \lor E_w) \le R_d(\hat{\lambda}_d) + R_w(\hat{\lambda}_w) \le \delta_d + \delta_w$ with probability at least $1 - \alpha$. For $n_{\text{cal}} = 250$ and $\alpha = 0.05$, the finite-sample margin is tight ($\varepsilon \approx 0.086$). $\square$
+*Proof Sketch.* By Theorem 1 of Conformal Risk Control (Angelopoulos et al., 2024), each axis individually satisfies $\mathbb{E}[E_d(\hat{\lambda}_d; x)] \le \delta_d$ and $\mathbb{E}[E_w(\hat{\lambda}_w; x)] \le \delta_w$ for any finite $n_{\text{cal}} \ge \lceil 1/\delta \rceil - 1$ (e.g., $n_{\text{cal}} = 250 \gg 24$ at $\delta = 0.04$). Applying the union bound over the two axes yields $\mathbb{E}[\mathbb{I}(E_d \lor E_w)] \le \mathbb{E}[E_d] + \mathbb{E}[E_w] \le \delta_d + \delta_w$. $\square$
 
 ---
 

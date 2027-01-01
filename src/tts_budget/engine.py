@@ -212,6 +212,8 @@ def run_kv_shared_probe(model,past_key_values,attention_mask,position_ids,probe_
         r.num_generated_tokens=len(r.token_ids);r.geom_prob=float(torch.stack(scores).mean().exp().detach().cpu()) if scores else 1.;r.text=tokenizer.decode(r.token_ids,skip_special_tokens=True) if tokenizer else ""
         return r
 
+MATH_SYSTEM_PROMPT = "Please reason step by step, and put your final answer within \\boxed{}."
+
 class InferenceEngine:
     def __init__(self,model_name,device="auto",dtype="bfloat16",local_files_only=True):
         try:import torch_npu  # noqa
@@ -223,20 +225,36 @@ class InferenceEngine:
         self.tokenizer=AutoTokenizer.from_pretrained(model_name,local_files_only=local_files_only);self.tokenizer.padding_side="left"
         if self.tokenizer.pad_token_id is None:self.tokenizer.pad_token=self.tokenizer.eos_token
         self.model=AutoModelForCausalLM.from_pretrained(model_name,torch_dtype=self.dtype,local_files_only=local_files_only).to(self.device).eval();self.model_name=model_name
-    def encode(self,prompt):
-        if getattr(self.tokenizer,"chat_template",None):return self.tokenizer.apply_chat_template([{"role":"user","content":prompt}],tokenize=True,add_generation_prompt=True,return_tensors="pt").to(self.device)
+    def _resolve_system_prompt(self,prompt,system_prompt=None,dataset=None,is_mc=None):
+        if system_prompt is not None:return system_prompt or None
+        if is_mc is True or dataset=="arc_c":return None
+        if is_mc is False or dataset is not None:return MATH_SYSTEM_PROMPT
+        # Backward compatibility when caller omits both dataset and is_mc.
+        if "(A)" in prompt and "(B)" in prompt:return None
+        return MATH_SYSTEM_PROMPT
+    def format_prompt(self,prompt,system_prompt=None,dataset=None,is_mc=None):
+        sys_prompt=self._resolve_system_prompt(prompt,system_prompt=system_prompt,dataset=dataset,is_mc=is_mc)
+        if getattr(self.tokenizer,"chat_template",None):
+            messages=([{"role":"system","content":sys_prompt}] if sys_prompt else [])+[{"role":"user","content":prompt}]
+            return self.tokenizer.apply_chat_template(messages,tokenize=False,add_generation_prompt=True)
+        return prompt
+    def encode(self,prompt,system_prompt=None,dataset=None,is_mc=None):
+        sys_prompt=self._resolve_system_prompt(prompt,system_prompt=system_prompt,dataset=dataset,is_mc=is_mc)
+        if getattr(self.tokenizer,"chat_template",None):
+            messages=([{"role":"system","content":sys_prompt}] if sys_prompt else [])+[{"role":"user","content":prompt}]
+            return self.tokenizer.apply_chat_template(messages,tokenize=True,add_generation_prompt=True,return_tensors="pt").to(self.device)
         return self.tokenizer(prompt,return_tensors="pt").input_ids.to(self.device)
-    def generate_records(self,prompt,max_new_tokens=512,temperature=0.,num_return_sequences=1,seed=None,enable_slot_compaction=True):
-        ids=self.encode(prompt); mask=__import__("torch").ones_like(ids); branches=prefill_shared_prefix(self.model,ids,num_return_sequences,mask)
+    def generate_records(self,prompt,max_new_tokens=512,temperature=0.,num_return_sequences=1,seed=None,enable_slot_compaction=True,dataset=None,is_mc=None):
+        ids=self.encode(prompt,dataset=dataset,is_mc=is_mc); mask=__import__("torch").ones_like(ids); branches=prefill_shared_prefix(self.model,ids,num_return_sequences,mask)
         records,_,_=_decode(self.model,ids.repeat_interleave(num_return_sequences,0),mask.repeat_interleave(num_return_sequences,0),max_new_tokens,enable_slot_compaction,temperature,16,None,branches["past_key_values"],branches["position_ids"],seed,self.tokenizer,branches["shared_prefix_kv_hit_rate"],branches["logits"])
         for i,r in enumerate(records):
             r.text=self.tokenizer.decode(r.token_ids,skip_special_tokens=True)
             # Count model prefill work once; subsequent branches reused the copied prefix KV.
             r.prefill_tokens=int(branches["prefill_tokens"]) if i==0 else 0
         return records
-    def prefill_shared_prefix(self,prompt,n):
+    def prefill_shared_prefix(self,prompt,n,dataset=None,is_mc=None):
         import torch
-        ids=self.encode(prompt); return prefill_shared_prefix(self.model,ids,n,torch.ones_like(ids))
+        ids=self.encode(prompt,dataset=dataset,is_mc=is_mc); return prefill_shared_prefix(self.model,ids,n,torch.ones_like(ids))
     def prefill_prefix_tokens(self,token_ids_1d,num_branches):
         import torch
         ids=token_ids_1d if hasattr(token_ids_1d,"ndim") else torch.tensor(token_ids_1d,device=self.device)
@@ -250,8 +268,8 @@ class InferenceEngine:
         if cached is None: return TraceRecord(text="",geom_prob=0.)
         ids=self.tokenizer(prompt,return_tensors="pt").input_ids.to(self.device)
         return self.run_kv_shared_probe(cached,mask,pos,ids,max_new_tokens=max_new_tokens)
-    def generate(self,prompt,max_new_tokens=512,temperature=0.,num_return_sequences=1):return [r.text for r in self.generate_records(prompt,max_new_tokens,temperature,num_return_sequences)]
-    def score_prompt(self,prompt):
+    def generate(self,prompt,max_new_tokens=512,temperature=0.,num_return_sequences=1,dataset=None,is_mc=None):return [r.text for r in self.generate_records(prompt,max_new_tokens,temperature,num_return_sequences,dataset=dataset,is_mc=is_mc)]
+    def score_prompt(self,prompt,dataset=None,is_mc=None):
         import torch
-        ids=self.encode(prompt); logits,m=batch_logits_metrics(self.model,ids,torch.ones_like(ids))
+        ids=self.encode(prompt,dataset=dataset,is_mc=is_mc); logits,m=batch_logits_metrics(self.model,ids,torch.ones_like(ids))
         return {k:float(v[0].detach().cpu()) for k,v in m.items()}
