@@ -163,12 +163,46 @@ def _weighted_mean(values):
     return sum(values) / len(values) if values else 0.0
 
 
-def _official_deepconf_vote(traces, kind, window=64):
-    valid = [(trace, _canonical(trace, kind)) for trace in traces if trace.stop_reason != "gconf_threshold"]
+def _official_deepconf_vote(traces, kind, window=64, accepted_answers=None):
+    aa = accepted_answers or {}
+    valid = [(trace, aa.get(i) or _canonical(trace, kind)) for i, trace in enumerate(traces) if trace.stop_reason != "gconf_threshold"]
     valid = [(trace, answer) for trace, answer in valid if answer]
     if not valid:
         return ""
     return _vote([answer for _, answer in valid], [_bottom_window_confidence(trace, window) for trace, _ in valid])
+
+
+def _apply_truncation_rescue(engine, prompt_ids_shared, traces, accepted_answers, aux_records, kind,
+                             rescued_indices=None, indices=None):
+    if prompt_ids_shared is None or not _can_online(engine):
+        return
+    target_idxs = range(len(traces)) if indices is None else indices
+    rescue_idxs = [
+        i for i in target_idxs
+        if ((rescued_indices is None or i not in rescued_indices)
+            and traces[i].stop_reason == "max_tokens" and not accepted_answers.get(i)
+            and extract_explicit_answer(traces[i].text, kind) == "" and traces[i].token_ids)
+    ]
+    if not rescue_idxs:
+        return
+    import torch
+    suffix_ids = _encode(engine, VERI_SUFFIX)
+    p_ids = prompt_ids_shared if prompt_ids_shared.ndim == 2 else prompt_ids_shared.unsqueeze(0)
+    for i in rescue_idxs:
+        if rescued_indices is not None:
+            rescued_indices.add(i)
+        tr = traces[i]
+        tr_tensor = torch.tensor(tr.token_ids, device=p_ids.device, dtype=p_ids.dtype).reshape(1, -1)
+        exact = torch.cat((p_ids, tr_tensor), dim=1)
+        rprefix = prefill_prefix_tokens(engine.model, exact, 1)
+        rp = run_kv_shared_probe(engine.model, rprefix["past_key_values"], rprefix["attention_mask"],
+                                 rprefix["position_ids"], suffix_ids, 16, tokenizer=engine.tokenizer)
+        rp.prefill_tokens = int(rprefix.get("prefill_tokens", 0)) + (int(suffix_ids.shape[1]) if suffix_ids is not None else 0)
+        aux_records.append(rp)
+        rescued = _probe_answer(rp, kind)
+        if rescued:
+            rp.answer = rescued
+            accepted_answers[i] = rescued
 
 
 def _run_online(engine, prompt, n, budget, temp, seed, compact, callback, chunk_size=16, online_stop_reason="online_prune", dataset=None):
@@ -190,14 +224,14 @@ def _call_online(engine, prompt, n, budget, temp, seed, compact, callback, chunk
 def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, calibration=None,
                ablate_no_depth_stop=False, ablate_no_width_realloc=False,
                ablate_no_contrastive_verify=False, ablate_no_slot_compaction=False,
-               ablate_no_truncation_rescue=False,
+               ablate_no_truncation_rescue=False, enable_truncation_rescue=False,
                max_tokens=1024, **kwargs):
     if method not in METHODS:
         raise ValueError(f"unknown method: {method}")
     sid = int(hashlib.sha256(f"{seed}:{problem.get('problem_id', '')}".encode()).hexdigest()[:8], 16)
     prompt = str(problem.get("problem", "")); kind = "arc_c" if dataset == "arc_c" else "math"
     conf = calibration or {}; calibrated = calibration is not None; traces = []; depth = width = verify = flipped = False
-    budget = max_tokens; aux_records = []; accepted_answers = {}; early_exit_answer = ""
+    budget = max_tokens; aux_records = []; accepted_answers = {}; rescued_indices = set(); early_exit_answer = ""
     if method == "tale_ep":
         est_prompt = (
             "Estimate the minimum number of tokens needed to solve this problem accurately. "
@@ -222,8 +256,14 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
         add(2, budget, .7); answers = [_canonical(x, kind) for x in traces]
         if not (answers[0] and answers[0] == answers[1]): add(6, budget, .7, offset=2)
     elif method == "esc":
+        esc_prompt_ids = _prompt_ids(engine, prompt, dataset=dataset) if (enable_truncation_rescue and _can_online(engine)) else None
         for rnd in range(4):
-            add(2, budget, .7, offset=rnd * 2); answers = [_canonical(x, kind) for x in traces[-2:]]
+            add(2, budget, .7, offset=rnd * 2)
+            wave_idxs = [len(traces) - 2, len(traces) - 1]
+            if enable_truncation_rescue and _can_online(engine):
+                _apply_truncation_rescue(engine, esc_prompt_ids, traces, accepted_answers, aux_records, kind,
+                                         indices=wave_idxs, rescued_indices=rescued_indices)
+            answers = [accepted_answers.get(len(traces) - 2 + j) or _canonical(traces[len(traces) - 2 + j], kind) for j in range(2)]
             if answers[0] and answers[0] == answers[1]:
                 early_exit_answer = answers[0]
                 width = (rnd < 3)
@@ -374,28 +414,7 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
         depth = bool(depth_stop_rows)
         # Truncation Rescue: extract answers from traces that hit max_tokens without an explicit answer.
         if (not ablate_no_truncation_rescue) and _can_online(engine) and len(traces) <= 8:
-            rescue_idxs = [
-                i for i, tr in enumerate(traces)
-                if (tr.stop_reason == "max_tokens" and not accepted_answers.get(i)
-                    and extract_explicit_answer(tr.text, kind) == "" and tr.token_ids)
-            ]
-            if rescue_idxs:
-                import torch
-                suffix_ids = _encode(engine, VERI_SUFFIX)
-                p_ids = prompt_ids_shared if prompt_ids_shared.ndim == 2 else prompt_ids_shared.unsqueeze(0)
-                for i in rescue_idxs:
-                    tr = traces[i]
-                    tr_tensor = torch.tensor(tr.token_ids, device=p_ids.device, dtype=p_ids.dtype).reshape(1, -1)
-                    exact = torch.cat((p_ids, tr_tensor), dim=1)
-                    rprefix = prefill_prefix_tokens(engine.model, exact, 1)
-                    rp = run_kv_shared_probe(engine.model, rprefix["past_key_values"], rprefix["attention_mask"],
-                                             rprefix["position_ids"], suffix_ids, 16, tokenizer=engine.tokenizer)
-                    rp.prefill_tokens = int(rprefix.get("prefill_tokens", 0)) + (int(suffix_ids.shape[1]) if suffix_ids is not None else 0)
-                    aux_records.append(rp)
-                    rescued = _probe_answer(rp, kind)
-                    if rescued:
-                        rp.answer = rescued
-                        accepted_answers[i] = rescued
+            _apply_truncation_rescue(engine, prompt_ids_shared, traces, accepted_answers, aux_records, kind)
         answers = [accepted_answers.get(i) or _canonical(x, kind) for i, x in enumerate(traces)]
         pool = list(dict.fromkeys(a for a in answers if a))
         score = {}
@@ -480,6 +499,11 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
             traces.extend(result["traces"])
         else: add(k_adapt, max(1, adaptive_max_tokens - len(prefix.token_ids)), .7, offset=1)
 
+    if method != "veri_stop" and enable_truncation_rescue and _can_online(engine):
+        prompt_ids_shared = _prompt_ids(engine, prompt, dataset=dataset)
+        _apply_truncation_rescue(engine, prompt_ids_shared, traces, accepted_answers, aux_records, kind,
+                                 rescued_indices=rescued_indices)
+
     candidate_answers = [accepted_answers.get(i) or _canonical(x, kind) for i, x in enumerate(traces)]
     weighted_methods = {"cisc", "deepconf", "veri_stop", "entropy_fork"}
     weights = ([_bottom_window_confidence(x, 64) for x in traces] if method == "deepconf"
@@ -489,10 +513,10 @@ def run_method(problem, engine, method="greedy", *, dataset="math500", seed=0, c
     elif method in {"deer", "dynasor"} and early_exit_answer:
         voted_pred = early_exit_answer
     elif method == "deepconf":
-        voted_pred = _official_deepconf_vote(traces, kind)
+        voted_pred = _official_deepconf_vote(traces, kind, accepted_answers=accepted_answers)
     elif method == "spec_compress":
-        vote_traces = [x for x in traces if x.stop_reason != "margin_prune"]
-        voted_pred = _vote([_canonical(x, kind) for x in vote_traces], None)
+        vote_pairs = [(i, x) for i, x in enumerate(traces) if x.stop_reason != "margin_prune"]
+        voted_pred = _vote([accepted_answers.get(i) or _canonical(x, kind) for i, x in vote_pairs], None)
     else:
         voted_pred = _vote(candidate_answers, weights)
     gold = str(problem.get("gold_answer", problem.get("answer", "")))

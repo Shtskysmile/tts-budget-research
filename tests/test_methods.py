@@ -573,3 +573,72 @@ class MethodTests(unittest.TestCase):
   self.assertNotEqual(r_off.pred_answer,'42')
   self.assertFalse(r_off.correct)
   self.assertFalse(r_off.verification_triggered)
+
+ def test_baseline_enable_truncation_rescue_sc8_and_esc(self):
+  import torch
+  import tts_budget.methods as methods
+  from unittest.mock import patch
+  class Online(MockEngine):
+   model=object()
+   tokenizer=type('Tok',(),{'padding_side':'left','decode':lambda self,ids,**kw:'still thinking no box'})()
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+   def generate_records(self,prompt,max_new_tokens,temperature,num_return_sequences,seed):
+    return [TraceRecord(list(range(6)),f'still thinking {seed}_{i} no box',6,stop_reason='max_tokens',per_token_conf=[.8]*6,per_token_top1_prob=[.9]*6) for i in range(num_return_sequences)]
+  probe_calls=[]
+  def rescue_probe(*a,**k):
+   probe_calls.append(1)
+   return TraceRecord([7,8,9],'42}',3,geom_prob=.95)
+  patches=(
+   patch.object(methods,'prefill_prefix_tokens',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((1,8),dtype=torch.long),'position_ids':torch.zeros((1,8),dtype=torch.long),'prefill_tokens':8}),
+   patch.object(methods,'run_kv_shared_probe',rescue_probe),
+   patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3,4]])),
+  )
+  with patches[0],patches[1],patches[2]:
+   for method_name in ('sc8','esc'):
+    probe_calls.clear()
+    r_off=run_method({'problem':'x','gold_answer':'42'},Online(),method_name,max_tokens=6,enable_truncation_rescue=False)
+    self.assertEqual(len(probe_calls),0,method_name)
+    self.assertEqual(len(r_off.aux_records),0,method_name)
+    self.assertNotEqual(r_off.pred_answer,'42',method_name)
+    self.assertFalse(r_off.correct,method_name)
+    self.assertEqual(r_off.total_generated_tokens,8*6,method_name)
+
+    r_on=run_method({'problem':'x','gold_answer':'42'},Online(),method_name,max_tokens=6,enable_truncation_rescue=True)
+    expected_k=2 if method_name=='esc' else 8
+    self.assertEqual(len(probe_calls),expected_k,method_name)
+    self.assertEqual(len(r_on.aux_records),expected_k,method_name)
+    self.assertEqual(r_on.pred_answer,'42',method_name)
+    self.assertTrue(r_on.correct,method_name)
+    self.assertEqual(r_on.total_generated_tokens,expected_k*6+expected_k*3,method_name)
+    self.assertEqual(r_on.prefill_tokens,expected_k*(8+2),method_name)
+  # Verify _official_deepconf_vote uses accepted_answers for non-pruned traces.
+  tr_ok=TraceRecord([1],'still thinking',1,stop_reason='max_tokens',per_token_conf=[1.5])
+  tr_pruned=TraceRecord([2],'\\boxed{99}',1,stop_reason='gconf_threshold',per_token_conf=[9.9])
+  self.assertEqual(methods._official_deepconf_vote([tr_ok,tr_pruned],'math',accepted_answers={0:'42'}),'42')
+
+ def test_esc_truncation_rescue_wave1_no_duplicate_probes(self):
+  import torch
+  import tts_budget.methods as methods
+  from unittest.mock import patch
+  class Online(MockEngine):
+   model=object()
+   tokenizer=type('Tok',(),{'padding_side':'left','decode':lambda self,ids,**kw:'intermediate step 17'})()
+   def encode(self,prompt): return torch.tensor([[1,2]])
+   def prefill_shared_prefix(self,prompt,n): return {}
+   def generate_records(self,prompt,max_new_tokens,temperature,num_return_sequences,seed):
+    return [TraceRecord(list(range(6)),'intermediate step 17',6,stop_reason='max_tokens',per_token_conf=[.8]*6,per_token_top1_prob=[.9]*6) for _ in range(num_return_sequences)]
+  probe_calls=[]
+  def rescue_probe(*a,**k):
+   probe_calls.append(1)
+   return TraceRecord([7,8,9],'42}',3,geom_prob=.95)
+  with patch.object(methods,'prefill_prefix_tokens',lambda *a,**k:{'past_key_values':None,'attention_mask':torch.ones((1,8),dtype=torch.long),'position_ids':torch.zeros((1,8),dtype=torch.long),'prefill_tokens':8}), \
+       patch.object(methods,'run_kv_shared_probe',rescue_probe), \
+       patch.object(methods,'_encode',lambda *a,**k:torch.tensor([[3,4]])):
+   r=run_method({'problem':'x','gold_answer':'42'},Online(),'esc',max_tokens=6,enable_truncation_rescue=True)
+  self.assertEqual(r.pred_answer,'42')
+  self.assertTrue(r.correct)
+  self.assertEqual(r.width_used,2)
+  self.assertTrue(r.width_early_exited)
+  self.assertEqual(len(r.aux_records),2)
+  self.assertEqual(len(probe_calls),2)

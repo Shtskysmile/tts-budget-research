@@ -18,7 +18,7 @@ def build_parser():
     h=sub.add_parser("health-check");_add_model(h);h.add_argument("--gsm8k-dir");h.add_argument("--data-dir");h.add_argument("--output","--output-dir",dest="output",default="outputs/health_check");h.add_argument("--limit",type=int,default=50);h.add_argument("--dtypes",default="float16,bfloat16,float32")
     c=sub.add_parser("calibrate");_add_model(c);c.add_argument("--dataset",default="math500",choices=["gsm8k","math500","arc_c"]);c.add_argument("--data-dir");c.add_argument("--gsm8k-dir");c.add_argument("--n-cal",type=int,default=250);c.add_argument("--seed",type=int,default=0);c.add_argument("--max-tokens",type=int,default=384);c.add_argument("--shard-idx",type=int,default=0);c.add_argument("--num-shards",type=int,default=1);c.add_argument("--output",default="outputs/calibration.json")
     mc=sub.add_parser("merge-calibration");mc.add_argument("--shards",required=True);mc.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);mc.add_argument("--model",required=True);mc.add_argument("--delta",type=float,default=0.04);mc.add_argument("--seed",type=int,default=0);mc.add_argument("--data-dir");mc.add_argument("--gsm8k-dir");mc.add_argument("--output",required=True)
-    e=sub.add_parser("eval");_add_model(e);e.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);e.add_argument("--split",default="test");e.add_argument("--data-dir");e.add_argument("--gsm8k-dir");e.add_argument("--method",default="greedy",choices=sorted(METHODS));e.add_argument("--output",default="outputs/run");e.add_argument("--calibration");e.add_argument("--limit",type=int);e.add_argument("--seed",type=int,default=0);e.add_argument("--max-tokens",type=int,default=1024);e.add_argument("--resume",action="store_true");e.add_argument("--batch-size",type=int,default=1);e.add_argument("--num-shards",type=int,default=1);e.add_argument("--shard-idx",type=int,default=0);e.add_argument("--ablate-no-depth-stop",action="store_true");e.add_argument("--ablate-no-width-realloc",action="store_true");e.add_argument("--ablate-no-contrastive-verify",action="store_true");e.add_argument("--ablate-no-slot-compaction",action="store_true");e.add_argument("--ablate-no-truncation-rescue",action="store_true")
+    e=sub.add_parser("eval");_add_model(e);e.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);e.add_argument("--split",default="test");e.add_argument("--data-dir");e.add_argument("--gsm8k-dir");e.add_argument("--method",default="greedy",choices=sorted(METHODS));e.add_argument("--output",default="outputs/run");e.add_argument("--calibration");e.add_argument("--limit",type=int);e.add_argument("--seed",type=int,default=0);e.add_argument("--max-tokens",type=int,default=1024);e.add_argument("--resume",action="store_true");e.add_argument("--batch-size",type=int,default=1);e.add_argument("--num-shards",type=int,default=1);e.add_argument("--shard-idx",type=int,default=0);e.add_argument("--ablate-no-depth-stop",action="store_true");e.add_argument("--ablate-no-width-realloc",action="store_true");e.add_argument("--ablate-no-contrastive-verify",action="store_true");e.add_argument("--ablate-no-slot-compaction",action="store_true");e.add_argument("--ablate-no-truncation-rescue",action="store_true");e.add_argument("--enable-truncation-rescue",action="store_true")
     me=sub.add_parser("merge-eval");me.add_argument("--shards",required=True);me.add_argument("--dataset",required=True,choices=["gsm8k","math500","arc_c"]);me.add_argument("--split",default="test");me.add_argument("--output",required=True);me.add_argument("--data-dir");me.add_argument("--gsm8k-dir")
     g=sub.add_parser("gate-check");g.add_argument("--run-dir",required=True);g.add_argument("--n-min",type=int,default=200)
     q=sub.add_parser("compare");q.add_argument("--run-dir",required=True);q.add_argument("--baseline-dir",required=True);q.add_argument("--output")
@@ -94,12 +94,13 @@ def main(argv=None):
             if not (isinstance(max_tok_v,int) and not isinstance(max_tok_v,bool) and max_tok_v>0):
                 raise ValueError(f"invalid provenance 'max_tokens' in {mp}: {max_tok_v!r}")
             abl_keys={"depth","width","contrastive","truncation_rescue","slot_compaction"}
+            abl_keys_with_rescue=abl_keys|{"baseline_rescue"}
             is_sha256=lambda s:isinstance(s,str) and len(s)==64 and all(ch in "0123456789abcdef" for ch in s.lower())
             psha_v=meta.get("prompt_sha256")
             if not is_sha256(psha_v):
                 raise ValueError(f"invalid provenance 'prompt_sha256' in {mp}: {psha_v!r}")
             abl_v=meta.get("ablations")
-            if not isinstance(abl_v,dict) or set(abl_v)!=abl_keys or not all(isinstance(v,bool) for v in abl_v.values()):
+            if not isinstance(abl_v,dict) or set(abl_v) not in (abl_keys,abl_keys_with_rescue) or not all(isinstance(v,bool) for v in abl_v.values()):
                 raise ValueError(f"invalid provenance 'ablations' in {mp}: {abl_v!r}")
             cal_sha_v=meta.get("calibration_sha256")
             if (meta.get("method") in calibrated_methods or cal_sha_v is not None) and not is_sha256(cal_sha_v):
@@ -420,7 +421,10 @@ def main(argv=None):
         if cal.get("prompt_sha256") is not None and str(cal.get("prompt_sha256"))!=prompt_sha256:
             raise ValueError(f"calibration prompt_sha256 mismatch: expected {prompt_sha256!r}, got {cal.get('prompt_sha256')!r}")
     cal_sha256=hashlib.sha256(Path(args.calibration).read_bytes()).hexdigest() if args.calibration and Path(args.calibration).exists() else None
-    eval_meta={"method":args.method,"model":args.model,"dtype":args.dtype,"dataset":args.dataset,"split":args.split,"seed":args.seed,"batch_size":args.batch_size,"max_tokens":int(args.max_tokens),"prompt_sha256":prompt_sha256,"n_total":len(rows),"calibration_path":str(args.calibration or ""),"calibration_sha256":cal_sha256,"ablations":{"depth":args.ablate_no_depth_stop,"width":args.ablate_no_width_realloc,"contrastive":args.ablate_no_contrastive_verify,"slot_compaction":args.ablate_no_slot_compaction,"truncation_rescue":args.ablate_no_truncation_rescue},"git_commit":os.popen("git rev-parse HEAD 2>/dev/null").read().strip(),"hyperparams":{"max_tokens":args.max_tokens}}
+    ablations={"depth":args.ablate_no_depth_stop,"width":args.ablate_no_width_realloc,"contrastive":args.ablate_no_contrastive_verify,"slot_compaction":args.ablate_no_slot_compaction,"truncation_rescue":args.ablate_no_truncation_rescue}
+    if args.enable_truncation_rescue:
+        ablations["baseline_rescue"]=True
+    eval_meta={"method":args.method,"model":args.model,"dtype":args.dtype,"dataset":args.dataset,"split":args.split,"seed":args.seed,"batch_size":args.batch_size,"max_tokens":int(args.max_tokens),"prompt_sha256":prompt_sha256,"n_total":len(rows),"calibration_path":str(args.calibration or ""),"calibration_sha256":cal_sha256,"ablations":ablations,"git_commit":os.popen("git rev-parse HEAD 2>/dev/null").read().strip(),"hyperparams":{"max_tokens":args.max_tokens}}
     if args.num_shards>1:
         eval_meta["num_shards"]=int(args.num_shards)
         eval_meta["shard_idx"]=int(args.shard_idx)
@@ -430,7 +434,7 @@ def main(argv=None):
     for item in rows:
         if item["problem_id"] in done:continue
         reset_peak_hbm();start=time.perf_counter()
-        result=run_method(item,engine,args.method,dataset=args.dataset,seed=args.seed,calibration=cal,max_tokens=args.max_tokens,ablate_no_depth_stop=args.ablate_no_depth_stop,ablate_no_width_realloc=args.ablate_no_width_realloc,ablate_no_contrastive_verify=args.ablate_no_contrastive_verify,ablate_no_slot_compaction=args.ablate_no_slot_compaction,ablate_no_truncation_rescue=args.ablate_no_truncation_rescue)
+        result=run_method(item,engine,args.method,dataset=args.dataset,seed=args.seed,calibration=cal,max_tokens=args.max_tokens,ablate_no_depth_stop=args.ablate_no_depth_stop,ablate_no_width_realloc=args.ablate_no_width_realloc,ablate_no_contrastive_verify=args.ablate_no_contrastive_verify,ablate_no_slot_compaction=args.ablate_no_slot_compaction,ablate_no_truncation_rescue=args.ablate_no_truncation_rescue,enable_truncation_rescue=args.enable_truncation_rescue)
         elapsed=time.perf_counter()-start
         kind="arc_c" if args.dataset=="arc_c" else "math";gold=str(item.get("gold_answer",item.get("answer","")));converge=None
         if result.traces and hasattr(engine,"tokenizer"):

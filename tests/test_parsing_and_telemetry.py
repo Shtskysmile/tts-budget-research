@@ -645,3 +645,52 @@ class TelemetryTests(unittest.TestCase):
     with patch.object(cli,'_engine',side_effect=RuntimeError('reached_engine')):
      with self.assertRaisesRegex(RuntimeError,'reached_engine'):
       cli.main(['eval','--model','m','--dtype','float16','--dataset','math500','--method','veri_stop','--max-tokens','512','--calibration',str(legacy_cal),'--output',str(d/'e4')])
+ def test_merge_eval_baseline_rescue_ablations_schema(self):
+  import shutil
+  from unittest.mock import patch
+  import tts_budget.cli as cli
+  from tts_budget.engine import TraceRecord
+  rows=[{'problem_id':f'm_{i}','problem':f'Compute {i}+1','gold_answer':str(i+1),'answer':str(i+1),'difficulty_level':1} for i in range(4)]
+  class FakeParam:
+   def numel(self):return 1
+  class FakeModel:
+   def parameters(self):return [FakeParam()]
+  class FakeTok:
+   def decode(self,ids,**kw):return '\\boxed{1}'
+  class FakeEngine:
+   model=FakeModel();tokenizer=FakeTok()
+   def generate_records(self,prompt,max_new_tokens=512,temperature=0.,num_return_sequences=1,seed=None,enable_slot_compaction=True):
+    num=int(prompt.split()[1].split('+')[0])
+    return [TraceRecord([1,2],f'\\boxed{{{num+1}}}',2,prefill_tokens=5,per_token_entropy=[.1,.1],per_token_conf=[4.,4.],per_token_margin=[2.,2.],per_token_top1_prob=[.9,.9]) for _ in range(num_return_sequences)]
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d)
+   shards_5=[d/f's5_{i}' for i in range(2)]
+   shards_6=[d/f's6_{i}' for i in range(2)]
+   with patch.object(cli,'load_dataset',lambda *a,**k:rows),patch.object(cli,'_engine',lambda a:FakeEngine()):
+    for i,sd in enumerate(shards_5):
+     self.assertEqual(cli.main(['eval','--dataset','math500','--split','test','--method','sc8','--num-shards','2','--shard-idx',str(i),'--output',str(sd)]),0)
+    for i,sd in enumerate(shards_6):
+     self.assertEqual(cli.main(['eval','--dataset','math500','--split','test','--method','sc8','--enable-truncation-rescue','--num-shards','2','--shard-idx',str(i),'--output',str(sd)]),0)
+    rm5=json.loads((shards_5[0]/'run_meta.json').read_text())
+    rm6=json.loads((shards_6[0]/'run_meta.json').read_text())
+    self.assertNotIn('baseline_rescue',rm5['ablations'])
+    self.assertTrue(rm6['ablations']['baseline_rescue'])
+    # Both 5-key and 6-key ablations merge cleanly
+    self.assertEqual(cli.main(['merge-eval','--shards',','.join(map(str,shards_5)),'--dataset','math500','--split','test','--output',str(d/'m5')]),0)
+    self.assertEqual(cli.main(['merge-eval','--shards',','.join(map(str,shards_6)),'--dataset','math500','--split','test','--output',str(d/'m6')]),0)
+    # Invalid extra key rejected
+    bad_extra=[d/f'bex_{i}' for i in range(2)]
+    for src,dst in zip(shards_6,bad_extra):
+     shutil.copytree(src,dst)
+     rm=json.loads((dst/'run_meta.json').read_text());rm['ablations']['bogus']=True
+     (dst/'run_meta.json').write_text(json.dumps(rm))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(map(str,bad_extra)),'--dataset','math500','--split','test','--output',str(d/'out_bex')])
+    # Non-bool baseline_rescue rejected
+    bad_type=[d/f'bty_{i}' for i in range(2)]
+    for src,dst in zip(shards_6,bad_type):
+     shutil.copytree(src,dst)
+     rm=json.loads((dst/'run_meta.json').read_text());rm['ablations']['baseline_rescue']='true'
+     (dst/'run_meta.json').write_text(json.dumps(rm))
+    with self.assertRaises(ValueError):
+     cli.main(['merge-eval','--shards',','.join(map(str,bad_type)),'--dataset','math500','--split','test','--output',str(d/'out_bty')])
