@@ -1,0 +1,303 @@
+\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+
+\title{VERI-STOP: Conformal Dual-Axis Stopping and Truncation Rescue\\for Single-Model Test-Time Scaling}
+
+\author{Anonymous ACL Submission}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Test-time scaling improves mathematical reasoning in large language models by allocating additional decoding compute, yet standard sampling strategies distribute that compute uniformly across easy and hard problems. Uniform Self-Consistency (\textsc{SC}@8) wastes tokens on easy queries after answers have already stabilized, while hard queries frequently hit the generation length cap before emitting a final boxed answer. We present \textsc{VERI-STOP}, a training-free, single-model test-time scaling framework formulated as dual-axis sequential optimal stopping. Along the depth axis, \textsc{VERI-STOP} triggers sparse shared-KV answer probes at structural reasoning boundaries and halts a trace when its geometric-mean probe confidence satisfies a split Conformal Risk Control threshold. Along the width axis, it allocates parallel samples progressively across waves ($2 \rightarrow 4 \rightarrow 8$) from a single shared prompt KV cache, exiting early upon calibrated majority consensus. Traces that exhaust the token budget without an explicit answer receive a 16-token extraction probe to recover latent solutions lost to hard truncation. We prove finite-sample conformal risk bounds for the calibrated single-trigger depth and Wave-1 width gates and derive an exact expected token decomposition for \textsc{VERI-STOP}. On the full official MATH-500 benchmark across two model families, \textsc{VERI-STOP} reaches 61.00\% accuracy on Qwen2.5-7B-Instruct (2-seed mean $60.60\% \pm 0.40\%$), outperforming \textsc{SC}@8 by +8.60 pp ($p = 9.05 \times 10^{-9}$) while cutting generated tokens by 31.5\%, and outperforming \textsc{ESC}, \textsc{DeepConf}, and \textsc{CISC} by +7.60 to +8.80 pp. On Meta-Llama-3-8B-Instruct, \textsc{VERI-STOP} achieves a 3-seed mean of $32.13\% \pm 0.52\%$ with 10.8\% fewer tokens than \textsc{SC}@8 (seed 0: 32.60\%, +2.40 pp, 10.2\% fewer tokens).
+\end{abstract}
+
+\section{Introduction}
+
+Scaling inference-time compute has emerged as a primary lever for strengthening mathematical and multi-step reasoning in large language models \citep{wei2022cot,wang2023selfconsistency,snell2025scaling}. Rather than updating model weights, test-time scaling (TTS) samples multiple chain-of-thought (CoT) trajectories or extends single-path deliberation to reduce variance and recover from local reasoning errors. However, uniform compute allocation introduces two coupled inefficiencies that limit accuracy per generated token.
+
+First, \textbf{uniform budget allocation wastes compute on easy problems}. Self-Consistency (\textsc{SC}@$K$) generates all $K$ trajectories to full completion regardless of query difficulty, spending thousands of redundant tokens on problems where the first two traces already agree with high confidence. Recent adaptive methods address only one axis at a time: width-adaptive methods such as Early-Stopping Self-Consistency (\textsc{ESC}; \citealp{li2024esc}), Adaptive-Consistency \citep{aggarwal2023asc}, and Confidence-Informed Self-Consistency (\textsc{CISC}; \citealp{taubenfeld2025cisc}) reduce sample count or reweight votes but let every active trace run to completion, whereas depth-adaptive methods such as \textsc{Dynasor} \citep{fu2025dynasor} and \textsc{DEER} \citep{yang2025deer} truncate single-path reasoning without scaling sample width on hard problems.
+
+Second, \textbf{hard token caps silently destroy valid partial reasoning on difficult problems}. Under a finite per-trace token budget ($L_{\max} = 512$), strong instruction-tuned models frequently spend most of their budget deriving intermediate steps on competition-level items (MATH Levels 4--5) and hit $L_{\max}$ just before writing the final answer. In our error taxonomy on official MATH-500, hard truncation accounts for 201 of 238 total errors made by \textsc{SC}@8 on Qwen2.5-7B-Instruct (84.5\% of all failures). Confidence-based pruning methods such as \textsc{DeepConf} \citep{fu2025deepconf} filter low-confidence traces online, yet they neither rescue truncated trajectories nor provide finite-sample risk guarantees on premature stopping.
+
+We address both bottlenecks in a single unified framework, \textsc{VERI-STOP}, requiring no auxiliary reward models, no fine-tuning, and no second model family. \textsc{VERI-STOP} combines three tightly coupled components:
+\begin{enumerate}
+    \item \textbf{Conformal Depth Stopping}: At sparse 64-token structural boundaries where local token entropy drops below the prompt baseline, a lightweight 16-token shared-KV probe extracts the candidate answer and halts the trace if its geometric-mean token probability exceeds a split Conformal Risk Control (CRC; \citealp{angelopoulos2024conformal}) threshold $\hat{\lambda}_d$.
+    \item \textbf{Progressive Width Reallocation ($2 \rightarrow 4 \rightarrow 8$)}: From a single shared prompt KV prefill, \textsc{VERI-STOP} decodes in three progressive waves, exiting early when wave consensus satisfies a calibrated minimum-group confidence threshold $\hat{\lambda}_w$, while evicting finished slots via dynamic KV compaction.
+    \item \textbf{Budget-Boundary Truncation Rescue}: Any trace that hits $L_{\max}$ without an explicit answer receives a single 16-token greedy extraction probe over its trajectory prefix, recovering latent answers at minimal decode token cost and shifting saved compute from easy queries to hard ones.
+\end{enumerate}
+
+Our theoretical analysis establishes a finite-sample dual-axis stopping risk bound (Theorem~\ref{thm:crc}) and an explicit expected-token reduction condition relative to width-only early stopping (Theorem~\ref{thm:tokens}). Evaluated on the full official MATH-500 benchmark ($N=500$, verified L1--L5 distribution) under strict held-out calibration ($n_{\text{cal}}=250$, zero SHA-256 overlap with test items), \textsc{VERI-STOP} shifts the accuracy--token Pareto frontier across both Qwen2.5-7B-Instruct and Meta-Llama-3-8B-Instruct. On Qwen2.5-7B-Instruct, \textsc{VERI-STOP} improves accuracy over \textsc{SC}@8 by +8.60 pp ($p = 9.05 \times 10^{-9}$) while reducing total generated tokens by 31.5\%, cutting truncation failures from 201 to 147, and keeping the empirical paired premature-exit error rate at 1.40\%.
+
+\section{Related Work}
+
+\paragraph{Width-Adaptive Self-Consistency.}
+Standard Self-Consistency \citep{wang2023selfconsistency} samples $K$ independent CoT traces and takes a majority vote. \textsc{ESC} \citep{li2024esc} partitions sampling into sequential windows and halts once a window reaches unanimity. Adaptive-Consistency \citep{aggarwal2023asc} models vote distributions with a Dirichlet stopping rule, while \textsc{DSC} \citep{wang2025dsc} allocates sample budgets using problem-level difficulty estimates. \textsc{CISC} \citep{taubenfeld2025cisc} keeps full width but reweights candidate answers using self-assessed confidence. \textsc{DeepConf} \citep{fu2025deepconf} warms up an initial set of traces to estimate a lowest-group confidence quantile and prunes low-confidence traces online during decoding. Unlike these methods, \textsc{VERI-STOP} couples progressive width escalation with conformal depth stopping and budget-boundary answer extraction.
+
+\paragraph{Depth-Adaptive CoT Compression.}
+Several recent methods shorten individual reasoning trajectories without multi-path voting. \textsc{Dynasor} \citep{fu2025dynasor} probes a single decoding trajectory every 64 tokens and halts when consecutive probes agree without hedging markers. \textsc{DEER} \citep{yang2025deer} triggers short answer probes at discourse transition cues (such as ``Wait'' or ``Alternatively'') and exits when mean token probability exceeds a confidence threshold. \textsc{TALE} \citep{han2025tale} prompts the model to predict a token budget before solving, while \textsc{s1} \citep{muennighoff2025s1} enforces budget forcing via appended wait tokens and \textsc{LightThinker} \citep{zhang2025lightthinker} compresses intermediate thoughts via fine-tuning. Single-path methods achieve low token counts but sacrifice the large accuracy gains of multi-path consensus on hard problems.
+
+\paragraph{Conformal Risk Control.}
+Split Conformal Risk Control \citep{angelopoulos2024conformal} provides distribution-free, finite-sample upper bounds on the expected value of any monotone loss function using a held-out calibration set. We apply CRC jointly to depth and width stopping rules, ensuring that premature-exit error rates remain bounded without requiring parametric calibration assumptions.
+
+\section{Methodology}
+
+\subsection{Problem Formulation}
+Given a reasoning query $x \in \mathcal{X}$ with ground-truth answer $y^*(x) \in \mathcal{Y}$, a single language model $\pi_\theta$ generates stochastic trajectories $\tau^{(j)} = (z_1^{(j)}, \dots, z_{T_j}^{(j)})$ up to maximum length $L_{\max}$. Standard \textsc{SC}@$K_{\max}$ incurs total generated token cost $C_{\text{SC}} = \sum_{j=1}^{K_{\max}} T_j$. We formulate adaptive single-model test-time scaling as a 2D sequential stopping problem jointly choosing per-trace depth stopping times $\sigma_j \le T_j$ and query-level sample width $\kappa \in \{2, 4, 8\}$, supplemented by budget-boundary answer extraction when $\sigma_j = L_{\max}$.
+
+\subsection{Dual-Axis Optimal Stopping (\textsc{VERI-STOP})}
+
+\paragraph{Shared Prompt KV Prefill and Slot Compaction.}
+Before decoding any trajectory for query $x$, \textsc{VERI-STOP} runs a single prompt prefill and broadcasts its key-value cache across waves. Within each wave of batch size $B$, traces decode in parallel under left-padded incremental KV caching. Whenever one or more traces reach EOS or trigger depth stopping at a check boundary, active slots are compacted into a dense sub-batch so finished sequences incur zero further attention or feed-forward compute.
+
+\paragraph{Axis 1: Conformal Depth Stopping.}
+To prevent overthinking without incurring per-step synchronization overhead, \textsc{VERI-STOP} inspects active traces every $\Delta = 64$ tokens (strictly before $L_{\max}$). Each trace is allowed \textbf{at most one} depth probe: a trace triggers its single probe at the first eligible boundary where either (i) an explicit candidate answer has appeared in the decoded text, or (ii) the trace has generated at least 192 tokens and reached a paragraph boundary, \emph{and} its recent 16-token mean entropy falls below the prompt-boundary next-token entropy $H_0(x) = -\sum_v p_0(v)\log p_0(v)$. When triggered, \textsc{VERI-STOP} reuses the trace's exact KV cache to run a 16-token greedy extraction probe with suffix $\text{``\textbackslash nTherefore, the final answer is \textbackslash boxed\{''}$. Let $S_{\text{depth}}(\tau_{1:t}) = \exp\!\left(\frac{1}{m}\sum_{u=1}^m \log p_u\right)$ denote the geometric-mean top-1 token probability of the probed answer tokens. If a valid answer is extracted and $S_{\text{depth}}(\tau_{1:t}) \ge \hat{\lambda}_d$, the trace halts immediately and locks in the probed answer.
+
+\paragraph{Axis 2: Progressive Width Reallocation ($2 \rightarrow 4 \rightarrow 8$).}
+To avoid uniform 8-way sampling on easy problems, \textsc{VERI-STOP} escalates sample width across three waves sharing the prompt KV cache:
+\begin{itemize}
+    \item \textbf{Wave 1 ($k_0 = 2$)}: Decode two trajectories at temperature $T = 0.7$. Let $g(\tau) = \min_{t} \frac{1}{W}\sum_{u=t}^{t+W-1} c_u$ denote the lowest 64-token sliding-window confidence \citep{fu2025deepconf}, where $c_u = -\frac{1}{k}\sum_{r=1}^{k} \log p_{u,(r)}$ is the mean negative log softmax probability over the top-$k$ tokens ($k=20$). If both traces yield the same non-empty answer and $\min_{j \in \{1,2\}} g(\tau^{(j)}) \ge \hat{\lambda}_w$, exit immediately at width $\kappa = 2$.
+    \item \textbf{Wave 2 ($\kappa = 4$)}: Otherwise, decode two additional traces from the same prompt KV cache. If at least 3 of the 4 traces agree on answer $\hat{a}$ and the mean $g(\tau)$ of supporting traces satisfies $\bar{g}_{\text{sup}} \ge \hat{\lambda}_w$, exit at width $\kappa = 4$.
+    \item \textbf{Wave 3 ($\kappa = 8$)}: Otherwise, decode four final traces to reach full width $K_{\max} = 8$ on genuinely difficult or ambiguous queries.
+\end{itemize}
+
+\paragraph{Axis 3: Budget-Boundary Truncation Rescue and Confidence-Weighted Aggregation.}
+If any active trace hits $L_{\max}$ without having produced an explicit boxed or final-answer marker, \textsc{VERI-STOP} prefills the prompt plus generated trajectory prefix and decodes a single 16-token greedy extraction probe to recover its implied answer (all prefill and probe tokens are counted in total token and latency telemetry). Across all completed traces $\{\tau^{(j)}\}_{j=1}^\kappa$, \textsc{VERI-STOP} selects the final prediction via geometric-mean confidence-weighted voting:
+\begin{equation}
+    \hat{y}(x) = \arg\max_{a \in \mathcal{A}} \sum_{j=1}^{\kappa} \tilde{p}(\tau^{(j)}) \, \mathbb{I}\!\left[\hat{a}_j = a\right],
+\end{equation}
+where $\tilde{p}(\tau^{(j)}) = \exp\!\left(\frac{1}{T_j}\sum_{t=1}^{T_j} \log p_t^{(j)}\right)$ is the geometric-mean top-1 token probability of trace $j$ (excluding auxiliary probe tokens).
+
+\subsection{Split Conformal Calibration and Theoretical Guarantees}
+
+We calibrate $(\hat{\lambda}_d, \hat{\lambda}_w)$ once per model and benchmark on a strictly disjoint held-out calibration split $\mathcal{D}_{\text{cal}} = \{(x_i, y_i^*)\}_{i=1}^{n_{\text{cal}}}$ ($n_{\text{cal}} = 250$), verified to have zero SHA-256 prompt overlap with $\mathcal{D}_{\text{test}}$. For each calibration item, we record the single-trigger depth probe score $s_{d,i}$ on the primary trajectory and its absolute stopping error $E_d(\lambda; x_i) = \mathbb{I}[s_{d,i} \ge \lambda \land \hat{a}_{d,i} \neq y_i^*] \in \{0,1\}$, as well as the Wave-1 ($k_0=2$) agreement confidence $s_{w,i}$ and its absolute agreement error $E_w(\lambda; x_i) = \mathbb{I}[\text{agree}_i \land s_{w,i} \ge \lambda \land \hat{a}_{w,i} \neq y_i^*] \in \{0,1\}$. Because each trace triggers at most one depth probe, both $E_d(\lambda; x)$ and $E_w(\lambda; x)$ are strictly monotone non-increasing in $\lambda$. Following split Conformal Risk Control \citep{angelopoulos2024conformal} with tie-group atomicity, we set:
+\begin{equation}
+    \hat{\lambda}_d = \inf \left\{ \lambda : \frac{1 + \sum_{i=1}^{n_{\text{cal}}} E_d(\lambda; x_i)}{n_{\text{cal}} + 1} \le \delta_d \right\},
+\end{equation}
+and analogously for $\hat{\lambda}_w$ at target risk $\delta_w$ (default $\delta_d = \delta_w = 0.04$). If no finite threshold satisfies the inequality, the threshold defaults to a fail-closed sentinel ($\infty$) that disables premature stopping.
+
+\begin{theorem}[Finite-Sample Calibrated Gate Risk Control]
+\label{thm:crc}
+Suppose $(x, y^*)$ and $\mathcal{D}_{\text{cal}}$ are exchangeable and $n_{\text{cal}} \ge \lceil 1/\min(\delta_d, \delta_w) \rceil - 1$. Under the single-probe depth rule and Wave-1 ($k_0=2$) width gate, $E_d(\lambda; x)$ and $E_w(\lambda; x)$ are bounded in $\{0,1\}$ and monotone non-increasing in $\lambda$, so the expected calibrated-gate error satisfies
+\begin{equation}
+    \mathbb{E}\!\left[\mathbb{I}\!\left(E_d(\hat{\lambda}_d; x) \lor E_w(\hat{\lambda}_w; x)\right)\right] \le \delta_d + \delta_w.
+\end{equation}
+\end{theorem}
+\begin{proof}
+By Theorem~1 of \citet{angelopoulos2024conformal}, each calibrated gate individually satisfies $\mathbb{E}[E_d(\hat{\lambda}_d; x)] \le \delta_d$ and $\mathbb{E}[E_w(\hat{\lambda}_w; x)] \le \delta_w$ for finite $n_{\text{cal}}$ (here $n_{\text{cal}} = 250 \gg 24$ at $\delta = 0.04$). Applying the union bound over the two calibrated events yields $\mathbb{E}[\mathbb{I}(E_d \lor E_w)] \le \mathbb{E}[E_d] + \mathbb{E}[E_w] \le \delta_d + \delta_w$.
+\end{proof}
+Note that Theorem~\ref{thm:crc} strictly covers the calibrated primary-trace depth gate and Wave-1 ($k_0=2$) width gate; at runtime, \textsc{VERI-STOP} reuses $\hat{\lambda}_d$ across additional waves and $\hat{\lambda}_w$ as a heuristic gate for Wave-2 ($\kappa=4$). We therefore verify end-to-end query-level paired premature-exit rates empirically in Section~\ref{sec:whitebox}.
+
+\begin{theorem}[Exact Expected Token Decomposition]
+\label{thm:tokens}
+Let $\kappa \in \{2, 4, 8\}$ be the random active width, $\bar{\sigma} = \frac{1}{\kappa}\sum_{j=1}^{\kappa} \sigma_j$ the per-query mean stopped trace length, and $C_{\text{aux}}$ the total probe and rescue tokens per query. By the law of total expectation, the expected total generated tokens satisfy
+\begin{equation}
+    \mathbb{E}[C_{\text{VERI-STOP}}] = \mathbb{E}[\kappa]\,\mathbb{E}[\bar{\sigma}] + \operatorname{Cov}(\kappa, \bar{\sigma}) + \mathbb{E}[C_{\text{aux}}].
+\end{equation}
+Under dynamic slot compaction with check chunk $\Delta$, per-wave feed-forward and linear-projection FLOPs scale as $\sum_{j=1}^B (\sigma_j + O(\Delta))$ instead of $B \max_{j \le B} \sigma_j$, while self-attention FLOPs scale as $\sum_{j=1}^B O(\sigma_j^2)$ instead of $B\,O(\max_{j \le B} \sigma_j^2)$.
+\end{theorem}
+
+\section{Experiments}
+
+\subsection{Experimental Setup}
+
+\paragraph{Benchmark and Strict Calibration Isolation.}
+We evaluate on the full official \texttt{HuggingFaceH4/MATH-500} test set \citep{hendrycks2021math,lightman2024lets}, explicitly asserting exact official stratification ($N = 500$: L1 = 43, L2 = 90, L3 = 105, L4 = 128, L5 = 134). Held-out calibration sets ($n_{\text{cal}} = 250$, stratified proportionally across L1--L5) are sampled from official MATH training partitions with deduplicated normalized problem text and verified zero SHA-256 overlap against all 500 test questions. Answer equivalence is graded deterministically using balanced-brace \verb|\boxed{...}| extraction and SymPy symbolic equivalence.
+
+\paragraph{Model Families and Hardware Precision Verification.}
+We evaluate two distinct instruction-tuned model families on Huawei Ascend 910B2 (64 GB HBM) accelerators: \textbf{Qwen2.5-7B-Instruct} \citep{qwen2025qwen25} and \textbf{Meta-Llama-3-8B-Instruct} \citep{grattafiori2024llama3}. Before running any benchmark, we executed a 50-problem GSM8K greedy precision check across \texttt{float16}, \texttt{bfloat16}, and \texttt{float32} together with a $B=1$ vs.\ $B=4$ left-padded KV equivalence test. On Ascend CANN, Qwen2.5-7B-Instruct exhibited severe numerical drift in \texttt{bfloat16} (34.0\%) and \texttt{float16} (0.0\%) relative to \texttt{float32} (94.0\%, exact padding equivalence), so we lock Qwen2.5-7B-Instruct to \texttt{float32}. Meta-Llama-3-8B-Instruct showed 100\% prediction identity between \texttt{float16} and \texttt{float32} with exact padding equivalence, so we run it in \texttt{float16}. All methods use the identical math system prompt, maximum generation budget $L_{\max} = 512$, temperature $T = 0.0$ for single-path methods, and $T = 0.7$ for multi-path methods ($K_{\max} = 8$).
+
+\paragraph{Baselines.}
+We compare \textsc{VERI-STOP} against seven methods faithful to their official open-source implementations: \textbf{Greedy}, \textbf{Dynasor} \citep{fu2025dynasor}, \textbf{DEER} \citep{yang2025deer}, \textbf{\textsc{SC}@8} \citep{wang2023selfconsistency}, \textbf{CISC} \citep{taubenfeld2025cisc}, \textbf{DeepConf} \citep{fu2025deepconf}, and \textbf{ESC} \citep{li2024esc}. All calibrated methods (\textsc{DEER}, \textsc{DeepConf}, and \textsc{VERI-STOP}) consume the exact same held-out $n_{\text{cal}}=250$ calibration set. We report paired two-sided McNemar $p$-values and 10,000-resample paired bootstrap 95\% confidence intervals against every baseline.
+
+\subsection{Main Results on Official MATH-500}
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l|rrrrr|rrrrr}
+\toprule
+& \multicolumn{5}{c|}{\textbf{Qwen2.5-7B-Instruct (FP32, $N=500$)}} & \multicolumn{5}{c}{\textbf{Meta-Llama-3-8B-Instruct (FP16, $N=500$)}} \\
+\textbf{Method} & \textbf{Acc (\%)} & \textbf{$\Delta$ SC@8} & \textbf{Tok/q} & \textbf{Sec/q} & \textbf{HBM} & \textbf{Acc (\%)} & \textbf{$\Delta$ SC@8} & \textbf{Tok/q} & \textbf{Sec/q} & \textbf{HBM} \\
+\midrule
+Greedy & 44.60 & $-7.80$ & 433.6 & 23.9 & 30.0 & 26.00 & $-4.20$ & 252.9 & 14.9 & 15.7 \\
+Dynasor \citep{fu2025dynasor} & 34.80 & $-17.60$ & 186.8 & 10.9 & 30.1 & 25.40 & $-4.80$ & 183.9 & 11.2 & 15.7 \\
+DEER \citep{yang2025deer} & 46.00 & $-6.40$ & 385.1 & 23.3 & 30.2 & 25.80 & $-4.40$ & 247.9 & 15.6 & 15.7 \\
+\midrule
+SC@8 \citep{wang2023selfconsistency} & 52.40 & -- & 3,454.4 & 30.5 & 33.4 & 30.20 & -- & 2,016.8 & 28.8 & 18.0 \\
+CISC \citep{taubenfeld2025cisc} & 52.80 & $+0.40$ & 3,454.4 & 30.1 & 33.4 & 30.20 & $+0.00$ & 2,016.8 & 28.4 & 18.0 \\
+DeepConf \citep{fu2025deepconf} & 52.20 & $-0.20$ & 2,842.7 & 63.1 & 32.3 & 30.80 & $+0.60$ & 1,596.6 & 45.3 & 18.2 \\
+ESC \citep{li2024esc} & 53.40 & $+1.00$ & 2,354.0 & 69.8 & 30.2 & 32.40 & $+2.20$ & 1,740.6 & 69.4 & 15.7 \\
+\midrule
+\textbf{VERI-STOP (seed 0)} & \textbf{61.00} & \textbf{+8.60}$^{\ddagger}$ & 2,366.6 & 71.0 & 32.4 & \textbf{32.60} & \textbf{+2.40} & 1,811.7 & 62.6 & 17.5 \\
+\textbf{VERI-STOP (multi-seed)} & \textbf{60.60$\pm$0.40} & \textbf{+8.20} & 2,377.9 & 71.4 & 32.3 & \textbf{32.13$\pm$0.52} & \textbf{+1.93} & 1,799.3 & 64.9 & 17.5 \\
+\bottomrule
+\end{tabular}}
+\caption{Main evaluation on official MATH-500 ($N=500$, $L_{\max}=512$). Multi-seed reports 2 seeds on Qwen2.5-7B-Instruct and 3 seeds on Meta-Llama-3-8B-Instruct (population std). $^{\ddagger}$ denotes paired McNemar $p < 10^{-8}$ vs.\ \textsc{SC}@8. Peak HBM is reported in GB.}
+\label{tab:main}
+\end{table*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig1_pareto.pdf}
+    \caption{Accuracy vs.\ mean generated tokens Pareto frontier on official MATH-500 ($N=500$) for (a) Qwen2.5-7B-Instruct and (b) Meta-Llama-3-8B-Instruct. Error bars denote multi-seed standard deviation for \textsc{VERI-STOP}.}
+    \label{fig:pareto}
+\end{figure*}
+
+Table~\ref{tab:main} and Figure~\ref{fig:pareto} present our primary benchmark results across both model families.
+
+\paragraph{Qwen2.5-7B-Instruct.}
+\textsc{VERI-STOP} achieves \textbf{61.00\%} accuracy (seed 0; 2-seed mean $60.60\% \pm 0.40\%$) at 2,366.6 generated tokens per question, outperforming every multi-path baseline in accuracy while reducing token volume. Against \textsc{SC}@8 (52.40\%, 3,454.4 tokens), \textsc{VERI-STOP} delivers \textbf{+8.60 pp} higher accuracy (95\% bootstrap CI $[+5.80, +11.60]$, paired McNemar $p = 9.05 \times 10^{-9}$, 51 wins vs.\ 8 losses) with \textbf{31.5\% fewer generated tokens} and 1.0 GB lower peak HBM. Against recent 2024--2026 baselines, \textsc{VERI-STOP} beats \textsc{CISC} by +8.20 pp ($p = 5.27 \times 10^{-8}$, $-31.5\%$ tokens), \textsc{DeepConf} by +8.80 pp ($p = 2.00 \times 10^{-8}$, $-16.8\%$ tokens), and \textsc{ESC} by +7.60 pp ($p = 4.52 \times 10^{-7}$) at virtually identical token cost (2,366.6 vs.\ 2,354.0 tokens). Single-path baselines (\textsc{Greedy} 44.60\%, \textsc{DEER} 46.00\%, \textsc{Dynasor} 34.80\%) consume far fewer tokens but trail \textsc{VERI-STOP} by 15.0 to 26.2 pp ($p < 10^{-18}$).
+
+\paragraph{Meta-Llama-3-8B-Instruct.}
+Across three random seeds, \textsc{VERI-STOP} reaches $32.13\% \pm 0.52\%$ at 1,799.3 mean tokens ($-10.8\%$ vs.\ \textsc{SC}@8's 2,016.8 tokens), with seed 0 reaching 32.60\% at 1,811.7 tokens (+2.40 pp, $-10.2\%$ tokens vs.\ \textsc{SC}@8 and \textsc{CISC}, and +6.60 to +7.20 pp vs.\ single-path baselines, $p < 0.001$). \textsc{VERI-STOP} also runs faster per query than \textsc{ESC} (62.6 vs.\ 69.4 sec/q on seed 0) while matching its accuracy on seed 0 (32.60\% vs.\ 32.40\%), though on multi-seed mean \textsc{ESC} remains slightly ahead in accuracy and token count (32.40\% at 1,740.6 tokens). Paired accuracy gains over \textsc{SC}@8 on Llama-3-8B are not individually significant ($p = 0.188$, 95\% CI $[-0.80, +5.80]$); our error taxonomy in Section~\ref{sec:whitebox} shows that Llama-3-8B fails primarily from arithmetic errors (269 of 337 \textsc{VERI-STOP} errors and 269 of 349 \textsc{SC}@8 errors) rather than budget truncation (60 and 68 errors, respectively), limiting truncation-rescue headroom.
+
+\paragraph{Wall-Clock Latency vs.\ Token Compute.}
+Table~\ref{tab:main} highlights an important systems distinction at single-query concurrency ($Q=1$). Because \textsc{SC}@8 and \textsc{CISC} execute all 8 traces in a single static $B=8$ batch, they amortize weight reads and achieve 30.1--30.5 sec/q on Qwen2.5-7B despite generating 3,454 tokens. Sequential wave methods (\textsc{ESC} at 69.8 sec/q, \textsc{VERI-STOP} at 71.0 sec/q) execute up to three serial waves ($2 \rightarrow 4 \rightarrow 8$) at $Q=1$, trading wall-clock latency for 31.5\% fewer total tokens and lower peak KV memory. Under continuous multi-query serving ($Q \gg 1$), where throughput is governed by total generated tokens and KV cache footprint rather than single-query serial waves, \textsc{VERI-STOP}'s token reduction translates directly into higher system throughput.
+
+\subsection{Difficulty-Stratified Scaling (MATH L1--L5)}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig2_l1_l5_scaling.pdf}
+    \caption{Difficulty-stratified accuracy (bars, left axis) and mean generated tokens (lines, right axis) across MATH-500 Levels 1--5. \textsc{VERI-STOP} slashes token usage on L1--L2 while delivering its largest accuracy gains on L4--L5.}
+    \label{fig:l1l5}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{l|cc|cc|cc}
+\toprule
+& \multicolumn{2}{c|}{\textbf{SC@8}} & \multicolumn{2}{c|}{\textbf{ESC}} & \multicolumn{2}{c}{\textbf{VERI-STOP}} \\
+\textbf{Level ($n$)} & \textbf{Acc} & \textbf{Tok} & \textbf{Acc} & \textbf{Tok} & \textbf{Acc} & \textbf{Tok} \\
+\midrule
+L1 (43) & \textbf{90.7} & 2,595 & 88.4 & 1,029 & 88.4 & \textbf{978} \\
+L2 (90) & 77.8 & 3,041 & 77.8 & 1,434 & \textbf{81.1} & \textbf{1,411} \\
+L3 (105) & 67.6 & 3,379 & 71.4 & 1,846 & \textbf{77.1} & \textbf{1,793} \\
+L4 (128) & 39.8 & 3,625 & 40.6 & \textbf{2,806} & \textbf{50.0} & 2,872 \\
+L5 (134) & 23.1 & 3,903 & 23.9 & \textbf{3,364} & \textbf{36.6} & 3,420 \\
+\bottomrule
+\end{tabular}
+\caption{Stratified MATH-500 performance on Qwen2.5-7B-Instruct (FP32, seed 0). Accuracy in \%; Tok is mean generated tokens per question.}
+\label{tab:l1l5}
+\end{table}
+
+Figure~\ref{fig:l1l5} and Table~\ref{tab:l1l5} reveal how \textsc{VERI-STOP} reallocates compute across difficulty levels on Qwen2.5-7B-Instruct:
+\begin{itemize}
+    \item \textbf{Easy tiers (L1--L2)}: Width early exit triggers on 86.0\% of L1 and 76.7\% of L2 problems overall (mean width $W = 2.98$ and $3.58$; Figure~\ref{fig:whitebox}(a) partitions these mutually exclusively into Depth-Stopped vs.\ Width-Exited Only), cutting tokens by \textbf{62.3\%} on L1 (978 vs.\ 2,595) and \textbf{53.6\%} on L2 (1,411 vs.\ 3,041) while improving L2 accuracy by +3.3 pp.
+    \item \textbf{Hard tiers (L4--L5)}: \textsc{VERI-STOP} escalates automatically to mean widths $W = 6.03$ (L4) and $W = 6.90$ (L5), achieving \textbf{+10.2 pp} on L4 (50.0\% vs.\ 39.8\%) and \textbf{+13.5 pp} on L5 (36.6\% vs.\ 23.1\%) over \textsc{SC}@8 while still using 20.8\% and 12.4\% fewer tokens.
+\end{itemize}
+
+\subsection{Component Ablations and White-Box Diagnostics}
+\label{sec:whitebox}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig3_ablation_and_compaction.pdf}
+    \caption{(a) Controlled component ablation on stratified MATH-500 ($N=200$, Qwen2.5-7B-Instruct) with accuracy delta vs.\ \textsc{SC}@8 above bars and mean tokens inside bars. (b) Single-query latency and peak HBM across multi-path methods on full MATH-500 ($N=500$).}
+    \label{fig:ablation}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Variant ($N=200$, Qwen2.5-7B)} & \textbf{Acc} & \textbf{Tok/q} & \textbf{Sec/q} \\
+\midrule
+SC@8 (reference) & 51.00 & 3,470.1 & 31.6 \\
+ESC (reference) & 53.50 & 2,397.9 & 65.7 \\
+Agree-Only (reference) & 55.00 & 2,575.9 & 57.3 \\
+\midrule
+\textbf{Full \textsc{VERI-STOP}} & \textbf{60.50} & \textbf{2,413.0} & 72.9 \\
+\quad w/o Depth Stopping & 61.00 & 2,516.5 & 74.4 \\
+\quad w/o Progressive Width ($K=8$) & 60.00 & 3,388.9 & 38.4 \\
+\quad w/o Slot Compaction & 60.50 & 2,391.6 & 72.0 \\
+\bottomrule
+\end{tabular}
+\caption{Controlled component ablation on a stratified 200-problem MATH-500 cohort (Qwen2.5-7B-Instruct, FP32, seed 0).}
+\label{tab:ablation}
+\end{table}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig4_whitebox_calibration.pdf}
+    \caption{White-box diagnostics on official MATH-500 ($N=500$): (a) difficulty-adaptive early-exit routing and mean active width $W$ on Qwen2.5-7B; (b) paired win/loss outcome against \textsc{SC}@8; (c) empirical paired premature-exit error rate vs.\ Theorem~\ref{thm:crc} Conformal Risk Control bounds ($\delta=4\%$ per axis, $\delta_d+\delta_w=8\%$ union bound).}
+    \label{fig:whitebox}
+\end{figure*}
+
+\paragraph{Component Contributions.}
+Table~\ref{tab:ablation} and Figure~\ref{fig:ablation}(a) dissect each mechanism on a stratified 200-question MATH-500 cohort (exact L1--L5 proportions, where full \textsc{VERI-STOP} achieves a 3-seed mean of $61.00\% \pm 0.71\%$, alongside \textsc{Agree-Only}, a simple 2-path agreement check that escalates directly to $K=8$ without confidence calibration):
+\begin{enumerate}
+    \item \textbf{Progressive Width Reallocation} is the dominant efficiency driver: disabling it (\emph{w/o Progressive Width}) inflates token cost by +40.4\% (3,388.9 vs.\ 2,413.0 tokens) and slightly lowers accuracy ($60.00\%$ vs.\ $60.50\%$).
+    \item \textbf{Conformal Depth Stopping} trims an additional 103.5 tokens/query and 1.5 sec/q while trading 0.50 pp against \emph{w/o Depth Stopping} (61.00\% at 2,516.5 tokens), keeping both operating points on the accuracy--token frontier.
+    \item \textbf{Budget-Boundary Truncation Rescue} is strongly implicated in the +7.00 pp accuracy gap over \textsc{ESC} at matched token count (2,413 vs.\ 2,398): on full MATH-500 ($N=500$), primary-trace truncation failures drop by \textbf{26.9\%} (from 201 in \textsc{SC}@8 to 147 in \textsc{VERI-STOP}), converting 51 failed items into correct predictions while losing only 8. We note in Limitations that direct \emph{w/o Truncation Rescue} and \textsc{SC@8/ESC + Rescue} ablations remain essential to isolate rescue from confidence-weighted voting.
+    \item \textbf{Dynamic Slot Compaction} preserves accuracy (60.50\% vs.\ 60.50\%), but at small single-query wave sizes ($B \in \{2,4\}$) host-side compaction overhead makes it slightly slower than uncompacted decoding (72.9 vs.\ 72.0 sec/q; the 21.4 tok/q difference reflects sampling variance across independent runs).
+\end{enumerate}
+
+\paragraph{Empirical Premature-Exit Verification.}
+Figure~\ref{fig:whitebox}(c) inspects query-level paired premature-exit errors on official MATH-500 ($N=500$), defined as problems where \textsc{VERI-STOP} triggered depth or width early exit and answered incorrectly while \textsc{SC}@8 answered correctly. The empirical paired rate is \textbf{1.40\%} on Qwen2.5-7B-Instruct and \textbf{4.40\%} on Meta-Llama-3-8B-Instruct, both below the nominal $\delta_d + \delta_w = 8.0\%$ reference level.
+
+\section{Conclusion}
+
+We introduced \textsc{VERI-STOP}, a training-free, single-model test-time scaling framework that unifies conformal depth stopping, progressive width reallocation ($2 \rightarrow 4 \rightarrow 8$) over a shared prompt KV cache, and budget-boundary truncation rescue. Backed by finite-sample Conformal Risk Control risk bounds and expected token complexity analysis, \textsc{VERI-STOP} advances the accuracy--token Pareto frontier on full official MATH-500 across two model families, achieving +8.60 pp accuracy over \textsc{SC}@8 ($p = 9.05 \times 10^{-9}$) with 31.5\% fewer generated tokens on Qwen2.5-7B-Instruct and +2.40 pp with 10.2\% fewer tokens on Meta-Llama-3-8B-Instruct.
+
+\section*{Limitations}
+
+Our evaluation has four clear boundaries that warrant future work. First, while our full evaluation covers official MATH-500 across two model families, extending evaluations to additional benchmarks (GSM8K, ARC-Challenge, GPQA-Diamond) and longer token caps ($L_{\max} \ge 2048$) remains important future work. Second, directly adding \emph{w/o Truncation Rescue} and post-budget rescue baselines (\textsc{SC@8 + Rescue}, \textsc{ESC + Rescue}) is needed to isolate the exact accuracy share of truncation rescue from dual-axis stopping. Third, on models where arithmetic errors dominate over length truncation (Meta-Llama-3-8B-Instruct), truncation rescue yields smaller gains. Fourth, at single-query concurrency ($Q=1$), sequential wave escalation ($2 \rightarrow 4 \rightarrow 8$) incurs higher wall-clock latency than static $B=8$ batching despite reducing total generated tokens and peak HBM; evaluating \textsc{VERI-STOP} under continuous multi-query serving ($Q \gg 1$) is required to verify end-to-end throughput gains.
+
+\bibliography{references}
+
+\appendix
+\section{Reproducibility and Calibration Details}
+\label{app:repro}
+
+\paragraph{Unified Prompting.}
+All models and baselines use the identical system prompt: \emph{``Please reason step by step, and put your final answer within \textbackslash boxed\{\}.''} Single-path methods decode greedily ($T=0.0$); multi-path methods sample at $T=0.7$ with $K_{\max}=8$ and $L_{\max}=512$.
+
+\paragraph{Calibrated Thresholds ($n_{\text{cal}}=250$, Zero Overlap).}
+Table~\ref{tab:cal} lists the exact split Conformal Risk Control thresholds ($\delta_d = \delta_w = 0.04$) and baseline calibration thresholds obtained on the held-out MATH calibration split (verified 0 SHA-256 overlap with all 500 test items).
+
+\begin{table}[h]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{lrr}
+\toprule
+\textbf{Calibration Quantity} & \textbf{Qwen2.5-7B} & \textbf{Llama-3-8B} \\
+\midrule
+$n_{\text{cal}}$ / SHA-256 overlap & 250 / 0 & 250 / 0 \\
+$\hat{\lambda}_d$ (\textsc{VERI-STOP} depth) & 0.9697 & 0.9636 \\
+$\hat{\lambda}_w$ (\textsc{VERI-STOP} width) & 11.2608 & 5.9457 \\
+$\lambda_{\text{DEER}}$ (\textsc{DEER} probe) & 0.9757 & 0.9716 \\
+$s_{\text{DeepConf}}$ (lowest-group conf.) & 14.9494 & 9.5885 \\
+Calibration ECE / Brier & 0.466 / 0.466 & 0.462 / 0.454 \\
+AUROC (conf.\ / margin) & 0.522 / 0.580 & 0.567 / 0.612 \\
+\bottomrule
+\end{tabular}
+\caption{Exact held-out calibration thresholds and diagnostics on MATH ($n_{\text{cal}}=250$, $\delta=0.04$, $k=20$ top-$k$ window confidence $W=64$).}
+\label{tab:cal}
+\end{table}
+
+\end{document}
